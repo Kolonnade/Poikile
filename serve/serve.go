@@ -1,6 +1,6 @@
 // Package serve is the delivery http.Handler: it authorizes every request,
 // answers from the tiered cache, and fills misses from storage through a
-// bounded pool.
+// bounded pool. A public asset is redirected to its public URL instead.
 package serve
 
 import (
