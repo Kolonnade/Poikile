@@ -228,6 +228,30 @@ func Provider(t *testing.T, p store.Provider, o Options) {
 		}
 	})
 
+	t.Run("UploadAnyType", func(t *testing.T) {
+		if !o.Uploads {
+			t.Skip("provider's upload targets are not served")
+		}
+		anyType := upload.Limits{MaxBytes: 64, AnyContentType: true}
+		t.Logf("upload 65 bytes against a 64-byte limit of any type")
+		k, _, status := sendWith(t, anyType, "application/x-tar", 65)
+		if status >= 200 && status <= 299 {
+			t.Errorf("status %d, want a refusal", status)
+		}
+		wantNotFound(t, ctx, p, o.Bucket, k)
+		for _, ct := range []string{"application/x-tar", "text/csv", "image/png"} {
+			t.Logf("upload %s", ct)
+			k, body, status := sendWith(t, anyType, ct, 32)
+			if status < 200 || status > 299 {
+				t.Fatalf("%s: status %d, want 2xx", ct, status)
+			}
+			got, info := mustGet(t, ctx, p, o.Bucket, k)
+			if !bytes.Equal(got, body) || info.ContentType != ct {
+				t.Errorf("Get %s: %d bytes of %q, want the upload as %s", k, len(got), info.ContentType, ct)
+			}
+		}
+	})
+
 	t.Run("OverwriteThenDelete", func(t *testing.T) {
 		t.Logf("put a key twice, delete it once: no version may remain")
 		k := objectKey(t)

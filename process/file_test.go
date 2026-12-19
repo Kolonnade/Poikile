@@ -91,6 +91,19 @@ func TestStoreFileRefused(t *testing.T) {
 		{"empty", "text/plain", nil, process.FileOptions{MaxBytes: 4}, process.ErrFileSize},
 		{"wrong size", "text/plain", []byte("123"), process.FileOptions{MaxBytes: 4, Size: 4}, process.ErrFileSize},
 		{"refused even when kept", "image/gif", []byte("nope"), process.FileOptions{MaxBytes: 100, KeepIncoming: true}, process.ErrFileType},
+		{"type not allowed", "application/zip", []byte("PK\x03\x04"), process.FileOptions{MaxBytes: 100, Allow: process.AllowTypes("application/pdf", "text/*")}, process.ErrFileNotAllowed},
+		{"over a per-type size", "text/plain", []byte("12345"), process.FileOptions{MaxBytes: 100, Allow: func(f process.File) error {
+			if f.Size > 4 {
+				return errors.New("text over 4 bytes")
+			}
+			return nil
+		}}, process.ErrFileNotAllowed},
+		{"sniffed mismatch", "application/pdf", []byte("plain text"), process.FileOptions{MaxBytes: 100, Allow: func(f process.File) error {
+			if f.SniffedType != f.DeclaredType {
+				return errors.New("bytes are not the declared type")
+			}
+			return nil
+		}}, process.ErrFileNotAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -195,5 +208,49 @@ func TestStoreFileThenRun(t *testing.T) {
 	}
 	if _, _, err := p.Get(ctx, bkt, in); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("incoming kept after Run: %v", err)
+	}
+}
+
+func TestAllowTypes(t *testing.T) {
+	allow := process.AllowTypes("application/pdf", "TEXT/*", " image/png ")
+	for ct, want := range map[string]bool{
+		"application/pdf":           true,
+		"Application/PDF":           true,
+		"text/plain; charset=utf-8": true,
+		"text/csv":                  true,
+		"image/png":                 true,
+		"image/jpeg":                false,
+		"application/pdfx":          false,
+		"application/zip":           false,
+		"textual/plain":             false,
+		"pdf":                       false,
+	} {
+		if got := allow(process.File{DeclaredType: ct}) == nil; got != want {
+			t.Errorf("%s: allowed = %v, want %v", ct, got, want)
+		}
+	}
+	if err := process.AllowTypes("*/*")(process.File{DeclaredType: "application/x-anything"}); err != nil {
+		t.Errorf("*/*: %v", err)
+	}
+}
+
+func TestStoreFileAllowed(t *testing.T) {
+	ctx := context.Background()
+	p := setup(t)
+	in, _ := store.IncomingKey(upID)
+	putTyped(t, p, in, "text/csv", []byte("a,b\n1,2\n"))
+	var seen process.File
+	f, err := process.StoreFile(ctx, p, bkt, upID, assetID, process.FileOptions{MaxBytes: 100, Allow: func(f process.File) error {
+		seen = f
+		return process.AllowTypes("text/*")(f)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen != f {
+		t.Errorf("Allow saw %+v, StoreFile returned %+v", seen, f)
+	}
+	if got, _, err := getBytes(t, p, f.Key); err != nil || string(got) != "a,b\n1,2\n" {
+		t.Errorf("stored %q, %v", got, err)
 	}
 }

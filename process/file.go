@@ -26,6 +26,8 @@ const (
 var (
 	ErrFileSize = errors.New("file is empty, over MaxBytes, or not the expected size")
 	ErrFileType = errors.New("file's declared type is malformed, or names an image its bytes are not")
+	// ErrFileNotAllowed wraps what FileOptions.Allow returned.
+	ErrFileNotAllowed = errors.New("file is not allowed")
 )
 
 // sniffLen is how many leading bytes StoreFile sniffs, as
@@ -46,6 +48,40 @@ type FileOptions struct {
 	// file, so a Pipeline.Run can then make an image's variants from the
 	// same upload. A refusal still deletes it.
 	KeepIncoming bool
+	// Allow, when set, decides whether a file may be stored, after the
+	// size and type checks above pass and before anything is copied. It
+	// sees the declared and sniffed types and the size, so it can hold a
+	// list of types and a size per type. A non-nil error refuses the file
+	// (wrapped in ErrFileNotAllowed) and deletes incoming. AllowTypes
+	// builds one from a list of types.
+	Allow func(File) error
+}
+
+// AllowTypes returns an Allow that accepts a file whose declared media
+// type matches one of patterns: an exact type ("application/pdf"), a
+// subtype wildcard ("text/*") or "*/*". Matching ignores case and
+// parameters, so "text/plain" matches "text/plain; charset=utf-8".
+//
+// The declared type is the client's claim. To hold the bytes to it as
+// well, write an Allow that also compares File.SniffedType.
+func AllowTypes(patterns ...string) func(File) error {
+	want := make([]string, len(patterns))
+	for i, p := range patterns {
+		want[i] = strings.ToLower(strings.TrimSpace(p))
+	}
+	return func(f File) error {
+		mt, _, err := mime.ParseMediaType(f.DeclaredType)
+		if err != nil {
+			return fmt.Errorf("declared type %q is malformed", f.DeclaredType)
+		}
+		major, _, _ := strings.Cut(mt, "/")
+		for _, w := range want {
+			if w == "*/*" || w == mt || strings.HasSuffix(w, "/*") && strings.TrimSuffix(w, "/*") == major {
+				return nil
+			}
+		}
+		return fmt.Errorf("type %s is not one of %s", mt, strings.Join(want, ", "))
+	}
 }
 
 // File is what the app records for a stored file.
@@ -66,11 +102,12 @@ type File struct {
 // StoreFile verifies incoming/<uploadID> and copies its bytes, unchanged,
 // to <kind>/<assetID>/file, then deletes incoming unless KeepIncoming.
 //
-// It refuses (ErrFileSize, ErrFileType) and deletes incoming when the file
-// is empty, over MaxBytes or not Size; when the declared type is missing
-// or malformed; or when the declared type is a raster image (image/*
-// other than SVG) and the bytes are not an image. Any other failure keeps
-// incoming so the job can retry.
+// It refuses (ErrFileSize, ErrFileType, ErrFileNotAllowed) and deletes
+// incoming when the file is empty, over MaxBytes or not Size; when the
+// declared type is missing or malformed; when the declared type is a
+// raster image (image/* other than SVG) and the bytes are not an image; or
+// when Allow returns an error. Any other failure keeps incoming so the job
+// can retry.
 func StoreFile(ctx context.Context, p store.Provider, bucket, uploadID, assetID string, o FileOptions) (File, error) {
 	if o.MaxBytes <= 0 {
 		return File{}, errors.New("process: FileOptions.MaxBytes must be positive")
@@ -116,6 +153,11 @@ func StoreFile(ctx context.Context, p store.Provider, bucket, uploadID, assetID 
 	f := File{Key: out, DeclaredType: info.ContentType, SniffedType: sniff(head), Size: info.Size}
 	if rasterType(f.DeclaredType) && !strings.HasPrefix(f.SniffedType, "image/") {
 		return refuse(fmt.Errorf("%w: declared %s, sniffed %s", ErrFileType, f.DeclaredType, f.SniffedType))
+	}
+	if o.Allow != nil {
+		if err := o.Allow(f); err != nil {
+			return refuse(fmt.Errorf("%w: %v", ErrFileNotAllowed, err))
+		}
 	}
 
 	body := &exactReader{r: io.MultiReader(bytes.NewReader(head), rc), left: info.Size}

@@ -140,3 +140,38 @@ func TestUploadExactType(t *testing.T) {
 		t.Fatalf("Get = %+v, %v", info, err)
 	}
 }
+
+func TestUploadAnyType(t *testing.T) {
+	p, _, _ := uploadSetup(t)
+	tg, err := p.SignUpload(context.Background(), bkt, upKey, upload.Limits{MaxBytes: 10, AnyContentType: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ct := range []string{"", "pdf", "text/"} {
+		if code := do(t, "PUT", tg.URL, ct, "x"); code != http.StatusUnsupportedMediaType {
+			t.Errorf("%q: status = %d", ct, code)
+		}
+	}
+	u, _ := url.Parse(tg.URL)
+	q := u.Query()
+	q.Del("any")
+	u.RawQuery = q.Encode()
+	if code := do(t, "PUT", u.String(), "application/x-tar", "x"); code != http.StatusForbidden {
+		t.Errorf("any dropped: status = %d", code)
+	}
+	q.Set("any", "1")
+	q.Set("exact", "1")
+	u.RawQuery = q.Encode()
+	if code := do(t, "PUT", u.String(), "application/x-tar", "x"); code != http.StatusForbidden {
+		t.Errorf("any and exact: status = %d", code)
+	}
+	if code := do(t, "PUT", tg.URL, "application/x-tar", "0123456789x"); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("too large: status = %d", code)
+	}
+	if code := do(t, "PUT", tg.URL, "application/x-tar", "tarball"); code != http.StatusNoContent {
+		t.Fatalf("status = %d", code)
+	}
+	if _, info, err := get(t, p, upKey); err != nil || info.ContentType != "application/x-tar" {
+		t.Fatalf("Get = %+v, %v", info, err)
+	}
+}

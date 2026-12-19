@@ -13,8 +13,8 @@ import (
 )
 
 // SignUpload returns a pre-signed POST whose policy limits the body to
-// 1..MaxBytes and the Content-Type to ContentTypePrefix, or exactly to
-// ContentType. It is a POST, not a PUT, because only a POST policy can
+// 1..MaxBytes and the Content-Type to ContentTypePrefix, exactly to
+// ContentType, or to anything with AnyContentType. It is a POST, not a PUT, because only a POST policy can
 // bound the size: a pre-signed PUT can't. No Content-Type field is added:
 // the browser sends the Content-Type field itself and the policy checks it.
 func (p *Provider) SignUpload(ctx context.Context, b, key string, lim upload.Limits) (upload.Target, error) {
@@ -25,6 +25,7 @@ func (p *Provider) SignUpload(ctx context.Context, b, key string, lim upload.Lim
 	if err := bucket.ValidateName(b); err != nil {
 		return upload.Target{}, err
 	}
+	// An empty starts-with is how a POST policy allows any value.
 	ctCond := []any{"starts-with", "$Content-Type", lim.ContentTypePrefix}
 	if lim.ContentType != "" {
 		ctCond = []any{"eq", "$Content-Type", lim.ContentType}

@@ -13,8 +13,12 @@ import (
 const DefaultTTL = 5 * time.Minute
 
 // Limits bound one signed upload. Set exactly one of ContentTypePrefix
-// (images: any "image/") or ContentType (files: the one type the app
-// declared).
+// (images: any "image/"), ContentType (files: the one type the app
+// declared) or AnyContentType (files of any type).
+//
+// A provider enforces only what a signature can carry: the size and one
+// type rule. A list of allowed types is the app's to enforce after the
+// upload, with process.FileOptions.Allow.
 type Limits struct {
 	// MaxBytes is the largest body accepted.
 	MaxBytes int64
@@ -23,6 +27,10 @@ type Limits struct {
 	// ContentType is the exact Content-Type the upload must carry, e.g.
 	// "application/pdf" or "text/plain; charset=utf-8".
 	ContentType string
+	// AnyContentType accepts any Content-Type. The type is the client's
+	// claim: process.StoreFile checks that it is well formed, and serve
+	// sends anything but a raster image as a download.
+	AnyContentType bool
 	// TTL is how long the signature lasts; 0 means DefaultTTL.
 	TTL time.Duration
 }
@@ -32,11 +40,18 @@ func (l Limits) Normalize() (Limits, error) {
 	if l.MaxBytes <= 0 {
 		return Limits{}, errors.New("upload: MaxBytes must be positive")
 	}
+	set := 0
+	for _, b := range []bool{l.ContentTypePrefix != "", l.ContentType != "", l.AnyContentType} {
+		if b {
+			set++
+		}
+	}
 	switch {
-	case l.ContentTypePrefix == "" && l.ContentType == "":
-		return Limits{}, errors.New("upload: ContentTypePrefix or ContentType is required")
-	case l.ContentTypePrefix != "" && l.ContentType != "":
-		return Limits{}, errors.New("upload: set ContentTypePrefix or ContentType, not both")
+	case set == 0:
+		return Limits{}, errors.New("upload: ContentTypePrefix, ContentType or AnyContentType is required")
+	case set > 1:
+		return Limits{}, errors.New("upload: set only one of ContentTypePrefix, ContentType and AnyContentType")
+	case l.AnyContentType:
 	case l.ContentType != "":
 		if err := ValidContentType(l.ContentType); err != nil {
 			return Limits{}, err

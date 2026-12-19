@@ -11,7 +11,7 @@ Like [Portiko](https://github.com/Kolonnade/Portiko), the name carries a **K**. 
 ## What it does
 
 - **Store** originals and their web and mobile sizes on S3-compatible storage, one bucket per owner, with keys your database chooses. Nothing lists a bucket.
-- **Upload** through pre-signed uploads limited to a type and a size: any image, or the one type the app declared for a file.
+- **Upload** through pre-signed uploads limited to a size and a type: any image, the one type the app declared for a file, or any type at all.
 - **Process** the original into display sizes with private metadata removed, including a full-size original re-encoded without its metadata.
 - **Keep files** (logs, diffs, JSON, PDFs, archives) as uploaded, after checking their size and sniffing their first bytes, and serve them only as downloads.
 - **Serve** every byte through your app after it authorizes the request, from two LRU caches (recent and older) so browsing old photos never evicts new ones.
@@ -41,6 +41,25 @@ Import these; don't copy them. If you need something that isn't exported, open a
 ## Files
 
 A file is any upload that isn't re-encoded. The app signs its upload for the exact type it declared (`upload.Limits{ContentType: "application/pdf", MaxBytes: n}`) and then calls `process.StoreFile`, which checks the size, sniffs the first 512 bytes and copies the bytes unchanged to `files/<assetID>/file`. It returns the declared and the sniffed type, so the app can record both and refuse the mismatches it cares about; it refuses a declared raster image whose bytes are not an image itself.
+
+When the app doesn't know the type in advance, it signs with `upload.Limits{AnyContentType: true, MaxBytes: n}`. The provider then enforces only the size; the type is whatever the client sends. A signature can carry one type rule, not a list, so the app's own limits go in `FileOptions.Allow`, which `StoreFile` calls with the declared and sniffed types and the size before it copies anything. An error refuses the file with `ErrFileNotAllowed` and deletes the upload. `process.AllowTypes("application/pdf", "text/*")` builds one from a list; write your own to set a size per type or to hold the bytes to the declared type:
+
+```go
+f, err := process.StoreFile(ctx, p, bucket, uploadID, assetID, process.FileOptions{
+	MaxBytes: 50 << 20,
+	Allow: func(f process.File) error {
+		if err := process.AllowTypes("application/pdf", "text/*", "application/zip")(f); err != nil {
+			return err
+		}
+		if strings.HasPrefix(f.DeclaredType, "text/") && f.Size > 1<<20 {
+			return errors.New("text files are limited to 1 MiB")
+		}
+		return nil
+	},
+})
+```
+
+Images keep their own path whichever limit signed them: run the image pipeline on an image upload, and `StoreFile` on everything else.
 
 `serve` sends a file with its stored type, `Content-Disposition: attachment` and the filename the app's resolver supplies, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. Only raster images (JPEG, PNG, GIF, WebP, AVIF) are ever inline; SVG and HTML are always attachments. Files larger than `StreamAbove` stream from storage instead of filling the cache.
 
