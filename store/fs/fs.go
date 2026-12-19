@@ -1,6 +1,8 @@
 // Package fs is a store.Provider over files under a root directory, for
 // local dev and home servers. Each object is one file, root/<bucket>/<key>,
-// holding its content type on the first line and then its bytes; writes go
+// holding a header line and then its bytes. The header is the content
+// type alone, or a JSON object when the object has other headers (a
+// content type never starts with "{"). Writes go
 // to a temp file and are renamed into place, so a failed Put leaves the
 // previous object (or nothing) behind.
 package fs
@@ -8,6 +10,7 @@ package fs
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -99,8 +102,12 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 	if err != nil {
 		return err
 	}
-	if strings.ContainsAny(info.ContentType, "\r\n") {
-		return fmt.Errorf("fs: put %s/%s: content type contains a newline", b, key)
+	if err := store.CheckInfo(info); err != nil {
+		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+	}
+	header, err := encodeHeader(info)
+	if err != nil {
+		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
 	}
 	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -122,7 +129,7 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 			os.Remove(tmp)
 		}
 	}()
-	if _, err = io.WriteString(f, info.ContentType+"\n"); err != nil {
+	if _, err = io.WriteString(f, header+"\n"); err != nil {
 		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
 	}
 	if _, err = io.Copy(f, body); err != nil {
@@ -138,6 +145,34 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
 	}
 	return nil
+}
+
+// header is the JSON form of an object's header line.
+type header struct {
+	ContentType        string `json:"contentType,omitempty"`
+	CacheControl       string `json:"cacheControl,omitempty"`
+	ContentDisposition string `json:"contentDisposition,omitempty"`
+}
+
+// encodeHeader writes the content type alone when it is the only header,
+// as every object before CacheControl and ContentDisposition was written.
+func encodeHeader(info store.ObjectInfo) (string, error) {
+	if info.CacheControl == "" && info.ContentDisposition == "" && !strings.HasPrefix(info.ContentType, "{") {
+		return info.ContentType, nil
+	}
+	b, err := json.Marshal(header{info.ContentType, info.CacheControl, info.ContentDisposition})
+	return string(b), err
+}
+
+func decodeHeader(line string) (store.ObjectInfo, error) {
+	if !strings.HasPrefix(line, "{") {
+		return store.ObjectInfo{ContentType: line}, nil
+	}
+	var h header
+	if err := json.Unmarshal([]byte(line), &h); err != nil {
+		return store.ObjectInfo{}, err
+	}
+	return store.ObjectInfo{ContentType: h.ContentType, CacheControl: h.CacheControl, ContentDisposition: h.ContentDisposition}, nil
 }
 
 type readCloser struct {
@@ -164,16 +199,16 @@ func (p *Provider) Get(ctx context.Context, b, key string) (io.ReadCloser, store
 		return nil, store.ObjectInfo{}, fmt.Errorf("fs: get %s/%s: %w", b, key, store.ErrNotFound)
 	}
 	r := bufio.NewReader(f)
-	ct, err := r.ReadString('\n')
-	if err != nil {
-		f.Close()
-		return nil, store.ObjectInfo{}, fmt.Errorf("fs: get %s/%s: bad header: %w", b, key, err)
+	line, err := r.ReadString('\n')
+	if err == nil {
+		var info store.ObjectInfo
+		if info, err = decodeHeader(strings.TrimSuffix(line, "\n")); err == nil {
+			info.Size = st.Size() - int64(len(line))
+			return readCloser{r, f}, info, nil
+		}
 	}
-	info := store.ObjectInfo{
-		ContentType: strings.TrimSuffix(ct, "\n"),
-		Size:        st.Size() - int64(len(ct)),
-	}
-	return readCloser{r, f}, info, nil
+	f.Close()
+	return nil, store.ObjectInfo{}, fmt.Errorf("fs: get %s/%s: bad header: %w", b, key, err)
 }
 
 // Delete removes the object; a missing one is not an error. Empty parent

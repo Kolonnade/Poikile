@@ -120,3 +120,28 @@ func TestTraversalRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestGetOneLineHeader(t *testing.T) {
+	p, err := New(t.TempDir(), Options{Secret: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.EnsureBucket(context.Background(), bkt, bucket.Baseline("https://app.example")); err != nil {
+		t.Fatal(err)
+	}
+	_, path, _ := p.path(bkt, "photos/x/web")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("image/jpeg\nbytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, info, err := p.Get(context.Background(), bkt, "photos/x/web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Close()
+	if info != (store.ObjectInfo{ContentType: "image/jpeg", Size: 5}) {
+		t.Fatalf("info = %+v", info)
+	}
+}

@@ -252,6 +252,25 @@ func Provider(t *testing.T, p store.Provider, o Options) {
 		}
 	})
 
+	t.Run("Headers", func(t *testing.T) {
+		k := objectKey(t)
+		in := store.ObjectInfo{ContentType: "application/pdf", Size: 3, CacheControl: "public, max-age=60", ContentDisposition: `attachment; filename="a.pdf"`}
+		t.Logf("put %s with Cache-Control and Content-Disposition", k)
+		if err := p.Put(ctx, o.Bucket, k, bytes.NewReader([]byte("pdf")), in); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+		got, info := mustGet(t, ctx, p, o.Bucket, k)
+		if string(got) != "pdf" || info != in {
+			t.Errorf("Get %s = %q, %+v; want %+v", k, got, info, in)
+		}
+		bad := objectKey(t)
+		t.Logf("a header with a newline is refused")
+		if err := p.Put(ctx, o.Bucket, bad, bytes.NewReader([]byte("x")), store.ObjectInfo{ContentType: "text/plain", Size: 1, CacheControl: "a\r\nX: y"}); err == nil {
+			t.Errorf("Put accepted a Cache-Control with a newline")
+		}
+		wantNotFound(t, ctx, p, o.Bucket, bad)
+	})
+
 	t.Run("OverwriteThenDelete", func(t *testing.T) {
 		t.Logf("put a key twice, delete it once: no version may remain")
 		k := objectKey(t)

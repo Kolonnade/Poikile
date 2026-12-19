@@ -6,7 +6,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 
 	"github.com/Kolonnade/Poikile/bucket"
 	"github.com/Kolonnade/Poikile/upload"
@@ -22,9 +24,26 @@ var ErrNoBucket = errors.New("store: no such bucket")
 var ErrBucketNotEmpty = errors.New("store: bucket not empty")
 
 // ObjectInfo describes a stored object.
+//
+// CacheControl and ContentDisposition are stored with the object and sent
+// by whoever serves it straight from storage (a public bucket, a CDN).
+// serve sets its own headers and ignores them.
 type ObjectInfo struct {
-	ContentType string
-	Size        int64
+	ContentType        string
+	Size               int64
+	CacheControl       string
+	ContentDisposition string
+}
+
+// CheckInfo rejects header values that could split a header. Every Put
+// calls it.
+func CheckInfo(info ObjectInfo) error {
+	for name, v := range map[string]string{"content type": info.ContentType, "cache control": info.CacheControl, "content disposition": info.ContentDisposition} {
+		if strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("store: %s contains a newline", name)
+		}
+	}
+	return nil
 }
 
 // Provider stores objects. Delete of a missing key is not an error, and

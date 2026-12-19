@@ -48,6 +48,13 @@ type FileOptions struct {
 	// file, so a Pipeline.Run can then make an image's variants from the
 	// same upload. A refusal still deletes it.
 	KeepIncoming bool
+	// Filename is the name the file downloads as when it is read straight
+	// from storage (a public bucket). It is stored in the object's
+	// Content-Disposition, cleaned by store.Attachment, and never in its
+	// key (rule 5).
+	Filename string
+	// CacheControl is stored with the file, for a public bucket or a CDN.
+	CacheControl string
 	// Allow, when set, decides whether a file may be stored, after the
 	// size and type checks above pass and before anything is copied. It
 	// sees the declared and sniffed types and the size, so it can hold a
@@ -100,7 +107,9 @@ type File struct {
 }
 
 // StoreFile verifies incoming/<uploadID> and copies its bytes, unchanged,
-// to <kind>/<assetID>/file, then deletes incoming unless KeepIncoming.
+// to <kind>/<assetID>/file, then deletes incoming unless KeepIncoming. The
+// file is stored with Content-Disposition: attachment, so even read
+// straight from a public bucket it downloads rather than renders.
 //
 // It refuses (ErrFileSize, ErrFileType, ErrFileNotAllowed) and deletes
 // incoming when the file is empty, over MaxBytes or not Size; when the
@@ -161,7 +170,9 @@ func StoreFile(ctx context.Context, p store.Provider, bucket, uploadID, assetID 
 	}
 
 	body := &exactReader{r: io.MultiReader(bytes.NewReader(head), rc), left: info.Size}
-	if err := p.Put(ctx, bucket, out, body, store.ObjectInfo{ContentType: f.DeclaredType, Size: f.Size}); err != nil {
+	// A file is always an attachment (rule 6), wherever it is served from.
+	stored := store.ObjectInfo{ContentType: f.DeclaredType, Size: f.Size, CacheControl: o.CacheControl, ContentDisposition: store.Attachment(o.Filename)}
+	if err := p.Put(ctx, bucket, out, body, stored); err != nil {
 		return File{}, fmt.Errorf("process: put %s: %w", out, err)
 	}
 	if !o.KeepIncoming {

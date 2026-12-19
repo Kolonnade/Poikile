@@ -29,8 +29,15 @@ const probeID = "00000000-0000-4000-8000-000000000000"
 type Pipeline struct {
 	Kind   string
 	Config image.Config
-	sem    chan struct{}
+	// CacheControl is stored with every variant, for a public bucket or
+	// a CDN. A key never changes content, so public buckets suit
+	// PublicCacheControl.
+	CacheControl string
+	sem          chan struct{}
 }
+
+// PublicCacheControl suits public objects: their keys never change content.
+const PublicCacheControl = "public, max-age=31536000, immutable"
 
 // New returns a Pipeline. An empty kind means "photos"; workers <= 0 means
 // runtime.NumCPU().
@@ -101,7 +108,7 @@ func (pl *Pipeline) Run(ctx context.Context, p store.Provider, bucket, uploadID,
 
 	out := Result{Format: res.Format, Width: res.Width, Height: res.Height, CapturedAt: res.CapturedAt}
 	for i, r := range res.Variants {
-		info := store.ObjectInfo{ContentType: r.ContentType, Size: int64(len(r.Data))}
+		info := store.ObjectInfo{ContentType: r.ContentType, Size: int64(len(r.Data)), CacheControl: pl.CacheControl}
 		if err := p.Put(ctx, bucket, keys[i], bytes.NewReader(r.Data), info); err != nil {
 			return Result{}, fmt.Errorf("process: put %s: %w", keys[i], err)
 		}

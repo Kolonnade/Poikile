@@ -202,3 +202,26 @@ func TestNew_Defaults(t *testing.T) {
 		t.Errorf("workers = %d, want %d", got, runtime.NumCPU())
 	}
 }
+
+func TestRun_CacheControl(t *testing.T) {
+	ctx := context.Background()
+	p := setup(t)
+	in, _ := store.IncomingKey(upID)
+	put(t, p, in, pt.JPEG(64, 64, nil, nil))
+	pl := pipeline(t, 0)
+	pl.CacheControl = process.PublicCacheControl
+	res, err := pl.Run(ctx, p, bkt, upID, assetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range res.Variants {
+		rc, info, err := p.Get(ctx, bkt, v.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc.Close()
+		if info.CacheControl != process.PublicCacheControl || info.ContentDisposition != "" {
+			t.Errorf("%s: %+v", v.Name, info)
+		}
+	}
+}

@@ -17,7 +17,7 @@ import (
 
 type object struct {
 	data []byte
-	ct   string
+	info store.ObjectInfo
 }
 
 // Provider keeps objects in maps.
@@ -54,6 +54,9 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 	if err := store.ValidKey(key); err != nil {
 		return err
 	}
+	if err := store.CheckInfo(info); err != nil {
+		return err
+	}
 	p.mu.RLock()
 	_, ok := p.buckets[b]
 	p.mu.RUnlock()
@@ -70,7 +73,8 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 	if !ok {
 		return fmt.Errorf("memory: put %s/%s: %w", b, key, store.ErrNoBucket)
 	}
-	objs[key] = object{data: data, ct: info.ContentType}
+	info.Size = int64(len(data))
+	objs[key] = object{data: data, info: info}
 	return nil
 }
 
@@ -83,7 +87,7 @@ func (p *Provider) Get(ctx context.Context, b, key string) (io.ReadCloser, store
 		return nil, store.ObjectInfo{}, fmt.Errorf("memory: get %s/%s: %w", b, key, store.ErrNotFound)
 	}
 	data := bytes.Clone(o.data)
-	return io.NopCloser(bytes.NewReader(data)), store.ObjectInfo{ContentType: o.ct, Size: int64(len(data))}, nil
+	return io.NopCloser(bytes.NewReader(data)), o.info, nil
 }
 
 // Delete removes the object; a missing one is not an error.

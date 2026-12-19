@@ -138,7 +138,12 @@ func (p *Provider) Get(ctx context.Context, b, key string) (io.ReadCloser, store
 		}
 		return nil, store.ObjectInfo{}, fmt.Errorf("s3: get %s/%s: %w", b, key, err)
 	}
-	return out.Body, store.ObjectInfo{ContentType: aws.ToString(out.ContentType), Size: aws.ToInt64(out.ContentLength)}, nil
+	return out.Body, store.ObjectInfo{
+		ContentType:        aws.ToString(out.ContentType),
+		Size:               aws.ToInt64(out.ContentLength),
+		CacheControl:       aws.ToString(out.CacheControl),
+		ContentDisposition: aws.ToString(out.ContentDisposition),
+	}, nil
 }
 
 // Put writes an object. A missing bucket returns store.ErrNoBucket.
@@ -146,9 +151,18 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 	if err := store.ValidKey(key); err != nil {
 		return err
 	}
+	if err := store.CheckInfo(info); err != nil {
+		return err
+	}
 	in := &awss3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: body}
 	if info.ContentType != "" {
 		in.ContentType = aws.String(info.ContentType)
+	}
+	if info.CacheControl != "" {
+		in.CacheControl = aws.String(info.CacheControl)
+	}
+	if info.ContentDisposition != "" {
+		in.ContentDisposition = aws.String(info.ContentDisposition)
 	}
 	if info.Size > 0 {
 		in.ContentLength = aws.Int64(info.Size)

@@ -254,3 +254,36 @@ func TestStoreFileAllowed(t *testing.T) {
 		t.Errorf("stored %q, %v", got, err)
 	}
 }
+
+func TestStoreFileHeaders(t *testing.T) {
+	ctx := context.Background()
+	p := setup(t)
+	in, _ := store.IncomingKey(upID)
+	putTyped(t, p, in, "image/png", pt.PNG(4, 4, nil, nil))
+	f, err := process.StoreFile(ctx, p, bkt, upID, assetID, process.FileOptions{MaxBytes: 1 << 20, Filename: "../Ünïcode report.png", CacheControl: process.PublicCacheControl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := getBytes(t, p, f.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `attachment; filename="_n_code report.png"; filename*=UTF-8''%C3%9Cn%C3%AFcode%20report.png`
+	if info.ContentDisposition != want || info.CacheControl != process.PublicCacheControl {
+		t.Fatalf("info = %+v", info)
+	}
+}
+
+func TestStoreFileAlwaysAttachment(t *testing.T) {
+	ctx := context.Background()
+	p := setup(t)
+	in, _ := store.IncomingKey(upID)
+	putTyped(t, p, in, "text/plain", []byte("x"))
+	f, err := process.StoreFile(ctx, p, bkt, upID, assetID, process.FileOptions{MaxBytes: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, info, _ := getBytes(t, p, f.Key); info.ContentDisposition != "attachment" || info.CacheControl != "" {
+		t.Fatalf("info = %+v", info)
+	}
+}
