@@ -643,3 +643,33 @@ func TestInvalidKeyNoCall(t *testing.T) {
 		t.Fatalf("calls = %v", a.calls)
 	}
 }
+
+func TestPublicURL(t *testing.T) {
+	key := "photos/" + testUUID + "/web"
+	for _, tt := range []struct {
+		o    Options
+		want string
+	}{
+		{Options{Region: "eu-west-1", PublicPrefixes: []string{"photos/"}}, "https://" + testBucket + ".s3.eu-west-1.amazonaws.com/" + key},
+		{Options{PublicPrefixes: []string{"photos/"}}, "https://" + testBucket + ".s3.us-east-1.amazonaws.com/" + key},
+		{Options{PublicPrefixes: []string{"photos/"}, PublicBaseURL: "https://cdn.example.com/"}, "https://cdn.example.com/" + key},
+		{Options{PublicPrefixes: []string{"photos/"}, PublicBaseURL: "http://localhost:9000/{bucket}"}, "http://localhost:9000/" + testBucket + "/" + key},
+	} {
+		p := newWithAPI(&stubAPI{}, &stubPresigner{}, tt.o)
+		if got, err := p.PublicURL(testBucket, key); err != nil || got != tt.want {
+			t.Errorf("%+v: PublicURL = %q, %v; want %q", tt.o, got, err, tt.want)
+		}
+	}
+	p := newWithAPI(&stubAPI{}, &stubPresigner{}, Options{PublicPrefixes: []string{"photos/"}})
+	for _, k := range []string{"files/" + testUUID + "/file", "incoming/" + testUUID, "photosx/a"} {
+		if _, err := p.PublicURL(testBucket, k); !errors.Is(err, store.ErrNotPublic) {
+			t.Errorf("%s: %v", k, err)
+		}
+	}
+	if _, err := p.PublicURL(testBucket, "photos/../x"); err == nil {
+		t.Error("unclean key accepted")
+	}
+	if _, err := newWithAPI(&stubAPI{}, &stubPresigner{}, Options{}).PublicURL(testBucket, key); !errors.Is(err, store.ErrNotPublic) {
+		t.Errorf("no prefixes: %v", err)
+	}
+}

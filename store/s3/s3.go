@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,6 +21,7 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 
+	"github.com/Kolonnade/Poikile/bucket"
 	"github.com/Kolonnade/Poikile/store"
 )
 
@@ -58,6 +61,16 @@ type Options struct {
 	// is skipped instead of failing. Leave it false on AWS, where every
 	// step must apply.
 	AllowUnsupported bool
+	// PublicPrefixes are the key prefixes PublicURL accepts: the
+	// PublicPrefixes of the template the app's public buckets are ensured
+	// with. Empty means PublicURL always returns store.ErrNotPublic.
+	PublicPrefixes []string
+	// PublicBaseURL is where public objects are read from, with
+	// "{bucket}" standing for the bucket's name, such as
+	// "https://cdn.example.com" (a CDN in front of one bucket) or
+	// "http://localhost:9000/{bucket}" (path-style MinIO). Empty means
+	// "https://{bucket}.s3.<Region>.amazonaws.com".
+	PublicBaseURL string
 }
 
 // Provider is a store.Provider on S3 or an S3-compatible endpoint.
@@ -67,7 +80,10 @@ type Provider struct {
 	opts    Options
 }
 
-var _ store.Provider = (*Provider)(nil)
+var (
+	_ store.Provider    = (*Provider)(nil)
+	_ store.PublicURLer = (*Provider)(nil)
+)
 
 // New wraps client. Use one Provider per credential (IAM role), so each
 // role's permissions bound what its Provider can do.
@@ -273,4 +289,32 @@ func denied(err error) bool {
 	}
 	var re *awshttp.ResponseError
 	return errors.As(err, &re) && re.HTTPStatusCode() == 403
+}
+
+// PublicURL returns PublicBaseURL + "/" + key, for a key under one of
+// Options.PublicPrefixes; any other key returns store.ErrNotPublic. The
+// bucket's policy, not this check, is what makes the object readable.
+func (p *Provider) PublicURL(b, key string) (string, error) {
+	if err := bucket.ValidateName(b); err != nil {
+		return "", err
+	}
+	if err := store.ValidKey(key); err != nil {
+		return "", err
+	}
+	if !(bucket.Template{PublicPrefixes: p.opts.PublicPrefixes}).IsPublicKey(key) {
+		return "", fmt.Errorf("s3: public url %s/%s: %w", b, key, store.ErrNotPublic)
+	}
+	base := p.opts.PublicBaseURL
+	if base == "" {
+		region := p.opts.Region
+		if region == "" {
+			region = "us-east-1"
+		}
+		base = "https://{bucket}.s3." + region + ".amazonaws.com"
+	}
+	segs := strings.Split(key, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.TrimRight(strings.ReplaceAll(base, "{bucket}", b), "/") + "/" + strings.Join(segs, "/"), nil
 }

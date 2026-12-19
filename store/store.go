@@ -23,6 +23,19 @@ var ErrNoBucket = errors.New("store: no such bucket")
 // ErrBucketNotEmpty is returned by DeleteBucket when objects remain.
 var ErrBucketNotEmpty = errors.New("store: bucket not empty")
 
+// ErrNotPublic is returned by PublicURL for a key that is not under one of
+// the bucket's public prefixes, or when public URLs are not configured.
+var ErrNotPublic = errors.New("store: not public")
+
+// PublicURLer is implemented by providers that can serve a public bucket
+// directly (see bucket.Template.PublicPrefixes). It is separate from
+// Provider so providers without public buckets need not implement it.
+type PublicURLer interface {
+	// PublicURL returns the URL anyone can read bucket/key from, or
+	// ErrNotPublic. It does not check that the object exists.
+	PublicURL(bucket, key string) (string, error)
+}
+
 // ObjectInfo describes a stored object.
 //
 // CacheControl and ContentDisposition are stored with the object and sent

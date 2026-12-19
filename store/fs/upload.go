@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -132,5 +133,51 @@ func (p *Provider) UploadHandler() http.Handler {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// PublicHandler serves GET and HEAD for keys under a public bucket's
+// PublicPrefixes, with their stored headers, as a public S3 bucket would:
+// for local development. The request path must be "<bucket>/<key>" (a
+// leading "/" is allowed); mount it with http.StripPrefix. Anything else
+// is the same 404.
+func (p *Provider) PublicHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		b, key, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if _, err := p.PublicURL(b, key); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		rc, info, err := p.Get(r.Context(), b, key)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer rc.Close()
+		h := w.Header()
+		if info.ContentType != "" {
+			h.Set("Content-Type", info.ContentType)
+		}
+		if info.CacheControl != "" {
+			h.Set("Cache-Control", info.CacheControl)
+		}
+		if info.ContentDisposition != "" {
+			h.Set("Content-Disposition", info.ContentDisposition)
+		}
+		h.Set("Content-Length", strconv.FormatInt(info.Size, 10))
+		h.Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			io.Copy(w, rc)
+		}
 	})
 }

@@ -24,12 +24,21 @@ import (
 	"github.com/Kolonnade/Poikile/store"
 )
 
-const tmpDir = ".tmp"
+const (
+	tmpDir = ".tmp"
+	// publicFile holds a public bucket's PublicPrefixes as JSON. Keys
+	// never start with ".", so it can't collide with an object.
+	publicFile = ".public"
+)
 
 // Options configure a Provider.
 type Options struct {
 	// BaseURL is where UploadHandler is mounted, e.g. "http://localhost:8080/upload".
 	BaseURL string
+	// PublicBaseURL is where PublicHandler is mounted, e.g.
+	// "http://localhost:8080/public". Empty means PublicURL returns
+	// store.ErrNotPublic.
+	PublicBaseURL string
 	// Secret signs upload URLs; at least 16 bytes.
 	Secret []byte
 	// Now defaults to time.Now.
@@ -42,7 +51,10 @@ type Provider struct {
 	opts Options
 }
 
-var _ store.Provider = (*Provider)(nil)
+var (
+	_ store.Provider    = (*Provider)(nil)
+	_ store.PublicURLer = (*Provider)(nil)
+)
 
 // New returns a Provider rooted at root.
 func New(root string, opts Options) (*Provider, error) {
@@ -56,6 +68,7 @@ func New(root string, opts Options) (*Provider, error) {
 		opts.Now = time.Now
 	}
 	opts.BaseURL = strings.TrimRight(opts.BaseURL, "/")
+	opts.PublicBaseURL = strings.TrimRight(opts.PublicBaseURL, "/")
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, fmt.Errorf("fs: %w", err)
@@ -81,7 +94,9 @@ func (p *Provider) path(b, key string) (string, string, error) {
 	return dir, filepath.Join(dir, filepath.FromSlash(key)), nil
 }
 
-// EnsureBucket creates root/<bucket> and its temp directory.
+// EnsureBucket creates root/<bucket> and its temp directory, and records
+// the template's PublicPrefixes for PublicHandler (or removes them, for a
+// private template).
 func (p *Provider) EnsureBucket(ctx context.Context, name string, t bucket.Template) error {
 	dir, err := p.bucketDir(name)
 	if err != nil {
@@ -93,7 +108,69 @@ func (p *Provider) EnsureBucket(ctx context.Context, name string, t bucket.Templ
 	if err := os.MkdirAll(filepath.Join(dir, tmpDir), 0o700); err != nil {
 		return fmt.Errorf("fs: ensure bucket %s: %w", name, err)
 	}
+	pub := filepath.Join(dir, publicFile)
+	if !t.Public() {
+		if err := os.Remove(pub); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("fs: ensure bucket %s: %w", name, err)
+		}
+		return nil
+	}
+	b, err := json.Marshal(t.PublicPrefixes)
+	if err != nil {
+		return fmt.Errorf("fs: ensure bucket %s: %w", name, err)
+	}
+	tmp, err := os.CreateTemp(filepath.Join(dir, tmpDir), "public-*")
+	if err != nil {
+		return fmt.Errorf("fs: ensure bucket %s: %w", name, err)
+	}
+	_, werr := tmp.Write(b)
+	cerr := tmp.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		os.Remove(tmp.Name())
+		return fmt.Errorf("fs: ensure bucket %s: %w", name, err)
+	}
+	if err := os.Rename(tmp.Name(), pub); err != nil {
+		os.Remove(tmp.Name())
+		return fmt.Errorf("fs: ensure bucket %s: %w", name, err)
+	}
 	return nil
+}
+
+// publicTemplate returns the bucket's recorded public prefixes; a private
+// or missing bucket has none.
+func (p *Provider) publicTemplate(b string) (bucket.Template, error) {
+	dir, err := p.bucketDir(b)
+	if err != nil {
+		return bucket.Template{}, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, publicFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return bucket.Template{}, nil
+	}
+	if err != nil {
+		return bucket.Template{}, err
+	}
+	var t bucket.Template
+	if err := json.Unmarshal(data, &t.PublicPrefixes); err != nil {
+		return bucket.Template{}, fmt.Errorf("fs: %s/%s: %w", b, publicFile, err)
+	}
+	return t, nil
+}
+
+// PublicURL returns PublicBaseURL/<bucket>/<key> for a key under one of
+// the bucket's public prefixes, or store.ErrNotPublic.
+func (p *Provider) PublicURL(b, key string) (string, error) {
+	if _, _, err := p.path(b, key); err != nil {
+		return "", err
+	}
+	t, err := p.publicTemplate(b)
+	if err != nil {
+		return "", err
+	}
+	if p.opts.PublicBaseURL == "" || !t.IsPublicKey(key) {
+		return "", fmt.Errorf("fs: public url %s/%s: %w", b, key, store.ErrNotPublic)
+	}
+	return p.opts.PublicBaseURL + "/" + b + "/" + key, nil
 }
 
 // Put writes body atomically.
@@ -242,6 +319,9 @@ func (p *Provider) DeleteBucket(ctx context.Context, name string) error {
 		}
 		if path == tmp && d.IsDir() {
 			return filepath.SkipDir
+		}
+		if path == filepath.Join(dir, publicFile) {
+			return nil
 		}
 		if !d.IsDir() {
 			return store.ErrBucketNotEmpty
