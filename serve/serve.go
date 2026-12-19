@@ -39,6 +39,10 @@ type Asset struct {
 	// storage (rule 5), so the app supplies it here; setting it implies
 	// Attachment.
 	Filename string
+	// Public says the asset is in a public bucket: the handler redirects
+	// to the provider's PublicURL instead of reading it, so links handed
+	// out before it became public keep working. Size need not be set.
+	Public bool
 }
 
 // CacheKey returns the cache key for a, which deletion must also use.
@@ -81,6 +85,10 @@ type Config struct {
 	// cache and streams from storage, so large files don't sit in memory.
 	// The pool bounds opening the stream, not sending it. Default 16 MiB.
 	StreamAbove int64
+	// PublicRedirect is the status a public asset is redirected with:
+	// 302 (the default), 303 or 307 while it may become private again,
+	// 301 or 308 once it never will.
+	PublicRedirect int
 }
 
 const (
@@ -140,6 +148,13 @@ func New(cfg Config) http.Handler {
 	if cfg.StreamAbove <= 0 {
 		cfg.StreamAbove = defaultStreamAbove
 	}
+	switch cfg.PublicRedirect {
+	case 0:
+		cfg.PublicRedirect = http.StatusFound
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		panic("serve: PublicRedirect must be 301, 302, 303, 307 or 308")
+	}
 	return &handler{cfg: cfg, variants: vs, pool: cfg.Pool}
 }
 
@@ -171,11 +186,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a, err := h.cfg.Resolver.Resolve(r, id, variant)
-	if err != nil || a.Size <= 0 {
+	if err != nil || (a.Size <= 0 && !a.Public) {
 		ev.Status = notFound(w)
 		return
 	}
 	ev.Owner, ev.AssetID, ev.Variant = a.Owner, id, variant
+	if a.Public {
+		h.redirect(w, a, &ev)
+		return
+	}
 
 	etag := `"` + a.ETag + `"`
 	if etagMatch(r.Header.Get("If-None-Match"), etag) {
@@ -216,6 +235,27 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	n, _ := w.Write(e.Data)
 	ev.Bytes = int64(n)
+}
+
+// redirect sends a public asset to its public URL. A provider without
+// public URLs, or a key that isn't public, is the same NotFound (rule 3).
+func (h *handler) redirect(w http.ResponseWriter, a Asset, ev *Event) {
+	ev.Tier = "public"
+	pu, ok := h.cfg.Provider.(store.PublicURLer)
+	if !ok {
+		ev.Status = notFound(w)
+		return
+	}
+	u, err := pu.PublicURL(a.Bucket, a.Key)
+	if err != nil {
+		ev.Status = notFound(w)
+		return
+	}
+	hd := w.Header()
+	hd.Set("Location", u)
+	hd.Set("Cache-Control", h.cfg.CacheControl)
+	w.WriteHeader(h.cfg.PublicRedirect)
+	ev.Status = h.cfg.PublicRedirect
 }
 
 // fail answers a failed fetch: NotFound for a missing object, nothing for

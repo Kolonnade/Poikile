@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -352,6 +353,7 @@ func TestNewPanics(t *testing.T) {
 	cases := map[string]func(*Config){
 		"original":  func(c *Config) { c.Variants = []string{"thumb", "original"} },
 		"nil cache": func(c *Config) { c.Cache = nil },
+		"redirect":  func(c *Config) { c.PublicRedirect = http.StatusOK },
 	}
 	for name, mod := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -405,5 +407,85 @@ func TestPool(t *testing.T) {
 	<-done
 	if shared.InUse() != 0 {
 		t.Fatalf("in use after = %d", shared.InUse())
+	}
+}
+
+// publicProvider gives countingProvider public URLs for photos/.
+type publicProvider struct{ *countingProvider }
+
+func (p publicProvider) PublicURL(b, key string) (string, error) {
+	if !strings.HasPrefix(key, "photos/") {
+		return "", store.ErrNotPublic
+	}
+	return "https://cdn.example.com/" + b + "/" + key, nil
+}
+
+func TestPublicRedirect(t *testing.T) {
+	for _, status := range []int{0, http.StatusPermanentRedirect} {
+		var evs []Event
+		f := newFixture(t, func(c *Config) {
+			c.PublicRedirect = status
+			c.OnServe = func(e Event) { evs = append(evs, e) }
+		})
+		f.cfg.Provider = publicProvider{f.prov}
+		f.h = New(f.cfg)
+		id, a := f.add(t, 1, "web", []byte("jpeg"))
+		a.Public, a.Size = true, 0
+		f.res.assets[id+"/web"] = a
+
+		rec := f.do("/assets/"+id+"?size=web", nil)
+		want := status
+		if want == 0 {
+			want = http.StatusFound
+		}
+		if rec.Code != want || rec.Header().Get("Location") != "https://cdn.example.com/"+testBucket+"/"+a.Key {
+			t.Fatalf("status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+		}
+		if f.prov.gets.Load() != 0 || entries(f.c) != 0 {
+			t.Errorf("a public asset was read (%d gets) or cached", f.prov.gets.Load())
+		}
+		if len(evs) != 1 || evs[0].Tier != "public" || evs[0].Status != want {
+			t.Errorf("events = %+v", evs)
+		}
+
+		f.res.allow.Store(false)
+		if rec := f.do("/assets/"+id+"?size=web", nil); rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
+			t.Errorf("unauthorized: %d %q", rec.Code, rec.Header().Get("Location"))
+		}
+	}
+}
+
+func TestPublicNotPublicKey(t *testing.T) {
+	f := newFixture(t, nil)
+	f.cfg.Provider = publicProvider{f.prov}
+	f.h = New(f.cfg)
+	id, a := f.add(t, 1, "web", []byte("jpeg"))
+	a.Public, a.Key = true, "files/"+id+"/file"
+	f.res.assets[id+"/web"] = a
+	if rec := f.do("/assets/"+id+"?size=web", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d", rec.Code)
+	}
+}
+
+func TestPublicWithoutPublicURLs(t *testing.T) {
+	f := newFixture(t, nil)
+	id, a := f.add(t, 1, "web", []byte("jpeg"))
+	a.Public = true
+	f.res.assets[id+"/web"] = a
+	if rec := f.do("/assets/"+id+"?size=web", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if f.prov.gets.Load() != 0 {
+		t.Error("read the object")
+	}
+}
+
+func TestPrivateStillStreams(t *testing.T) {
+	f := newFixture(t, nil)
+	f.cfg.Provider = publicProvider{f.prov}
+	f.h = New(f.cfg)
+	id, _ := f.add(t, 1, "web", []byte("jpeg"))
+	if rec := f.do("/assets/"+id+"?size=web", nil); rec.Code != 200 || rec.Body.String() != "jpeg" {
+		t.Fatalf("status %d %q", rec.Code, rec.Body.String())
 	}
 }
