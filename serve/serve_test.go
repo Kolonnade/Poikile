@@ -489,3 +489,46 @@ func TestPrivateStillStreams(t *testing.T) {
 		t.Fatalf("status %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestDeletePublic(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, nil)
+	pp := publicProvider{f.prov}
+	_, a := f.add(t, 1, "web", []byte("jpeg"))
+	f.c.Put(a.CacheKey(), cache.Entry{Data: []byte("jpeg")})
+	var purged []string
+	purge := func(_ context.Context, u string) error { purged = append(purged, u); return nil }
+
+	if err := DeletePublic(ctx, f.c, pp, testBucket, a.Key, purge); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := f.c.Get(a.CacheKey()); ok {
+		t.Error("still cached")
+	}
+	if _, _, err := f.prov.Provider.Get(ctx, testBucket, a.Key); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("not deleted: %v", err)
+	}
+	if !reflect.DeepEqual(purged, []string{"https://cdn.example.com/" + testBucket + "/" + a.Key}) {
+		t.Errorf("purged = %v", purged)
+	}
+
+	purged = nil
+	if err := DeletePublic(ctx, f.c, pp, testBucket, "files/00000000-0000-4000-8000-000000000001/file", purge); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeletePublic(ctx, f.c, f.prov, testBucket, a.Key, purge); err != nil {
+		t.Fatal(err)
+	}
+	if purged != nil {
+		t.Errorf("purged a private key: %v", purged)
+	}
+
+	_, b := f.add(t, 2, "web", []byte("jpeg"))
+	err := DeletePublic(ctx, f.c, pp, testBucket, b.Key, func(context.Context, string) error { return errors.New("cdn down") })
+	if err == nil {
+		t.Fatal("purge error lost")
+	}
+	if _, _, gerr := f.prov.Provider.Get(ctx, testBucket, b.Key); !errors.Is(gerr, store.ErrNotFound) {
+		t.Errorf("a failed purge kept the object: %v", gerr)
+	}
+}

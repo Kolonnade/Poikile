@@ -6,6 +6,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -364,6 +365,34 @@ func Delete(ctx context.Context, c *cache.Cache, p store.Provider, bucket, key s
 	err := p.Delete(ctx, bucket, key)
 	c.Remove(ck)
 	return err
+}
+
+// Purger removes a public URL from a CDN's cache.
+type Purger func(ctx context.Context, url string) error
+
+// DeletePublic deletes like Delete, then, for a key the provider serves
+// publicly, calls purge with its public URL, so a CDN stops serving it.
+// Browsers and any other cache that already holds the object keep it until
+// its Cache-Control runs out: deleting can't recall a public URL. A key
+// that isn't public, or a provider without public URLs, is only deleted.
+func DeletePublic(ctx context.Context, c *cache.Cache, p store.Provider, bucket, key string, purge Purger) error {
+	var u string
+	if pu, ok := p.(store.PublicURLer); ok && purge != nil {
+		var err error
+		if u, err = pu.PublicURL(bucket, key); err != nil && !errors.Is(err, store.ErrNotPublic) {
+			return err
+		}
+	}
+	if err := Delete(ctx, c, p, bucket, key); err != nil {
+		return err
+	}
+	if u == "" {
+		return nil
+	}
+	if err := purge(ctx, u); err != nil {
+		return fmt.Errorf("serve: purge %s: %w", u, err)
+	}
+	return nil
 }
 
 // inlineTypes are the raster image types a browser may display inline.
