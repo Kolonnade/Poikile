@@ -37,6 +37,8 @@ type stubAPI struct {
 	lifecycle *awss3.PutBucketLifecycleConfigurationInput
 	cors      *awss3.PutBucketCorsInput
 	logging   *awss3.PutBucketLoggingInput
+	block     *awss3.PutPublicAccessBlockInput
+	policy    *awss3.PutBucketPolicyInput
 	put       *awss3.PutObjectInput
 	getOut    *awss3.GetObjectOutput
 	putOpts   int
@@ -55,8 +57,13 @@ func (s *stubAPI) CreateBucket(_ context.Context, in *awss3.CreateBucketInput, _
 	s.create = in
 	return &awss3.CreateBucketOutput{}, s.call("CreateBucket")
 }
-func (s *stubAPI) PutPublicAccessBlock(_ context.Context, _ *awss3.PutPublicAccessBlockInput, _ ...func(*awss3.Options)) (*awss3.PutPublicAccessBlockOutput, error) {
+func (s *stubAPI) PutPublicAccessBlock(_ context.Context, in *awss3.PutPublicAccessBlockInput, _ ...func(*awss3.Options)) (*awss3.PutPublicAccessBlockOutput, error) {
+	s.block = in
 	return &awss3.PutPublicAccessBlockOutput{}, s.call("PutPublicAccessBlock")
+}
+func (s *stubAPI) PutBucketPolicy(_ context.Context, in *awss3.PutBucketPolicyInput, _ ...func(*awss3.Options)) (*awss3.PutBucketPolicyOutput, error) {
+	s.policy = in
+	return &awss3.PutBucketPolicyOutput{}, s.call("PutBucketPolicy")
 }
 func (s *stubAPI) PutBucketEncryption(_ context.Context, _ *awss3.PutBucketEncryptionInput, _ ...func(*awss3.Options)) (*awss3.PutBucketEncryptionOutput, error) {
 	return &awss3.PutBucketEncryptionOutput{}, s.call("PutBucketEncryption")
@@ -161,6 +168,52 @@ func TestEnsureBucketOrder(t *testing.T) {
 	le := a.logging.BucketLoggingStatus.LoggingEnabled
 	if aws.ToString(le.TargetBucket) != "acme-logs" || aws.ToString(le.TargetPrefix) != testBucket+"/" {
 		t.Fatalf("logging = %+v", le)
+	}
+}
+
+func TestEnsureBucketPrivateBlocksAll(t *testing.T) {
+	p, a, _ := newStub("")
+	if err := p.EnsureBucket(context.Background(), testBucket, bucket.Baseline("https://app.example")); err != nil {
+		t.Fatal(err)
+	}
+	c := a.block.PublicAccessBlockConfiguration
+	if !aws.ToBool(c.BlockPublicAcls) || !aws.ToBool(c.IgnorePublicAcls) || !aws.ToBool(c.BlockPublicPolicy) || !aws.ToBool(c.RestrictPublicBuckets) {
+		t.Fatalf("block = %+v", c)
+	}
+	if a.policy != nil {
+		t.Fatalf("private bucket got a policy: %s", aws.ToString(a.policy.Policy))
+	}
+}
+
+func TestEnsureBucketPublic(t *testing.T) {
+	p, a, _ := newStub("")
+	tpl := bucket.Baseline("https://app.example")
+	tpl.PublicPrefixes = []string{"photos/", "files/"}
+	if err := p.EnsureBucket(context.Background(), testBucket, tpl); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"CreateBucket", "PutPublicAccessBlock", "PutBucketPolicy", "PutBucketEncryption", "PutBucketVersioning", "PutBucketLifecycleConfiguration", "PutBucketCors"}
+	if !reflect.DeepEqual(a.calls, want) {
+		t.Fatalf("calls = %v", a.calls)
+	}
+	c := a.block.PublicAccessBlockConfiguration
+	if !aws.ToBool(c.BlockPublicAcls) || !aws.ToBool(c.IgnorePublicAcls) || aws.ToBool(c.BlockPublicPolicy) || aws.ToBool(c.RestrictPublicBuckets) {
+		t.Fatalf("block = %+v", c)
+	}
+	var pol struct {
+		Statement []struct {
+			Effect, Principal string
+			Action            any
+			Resource          []string
+		}
+	}
+	if err := json.Unmarshal([]byte(aws.ToString(a.policy.Policy)), &pol); err != nil {
+		t.Fatal(err)
+	}
+	st := pol.Statement
+	if len(st) != 1 || st[0].Effect != "Allow" || st[0].Principal != "*" || st[0].Action != "s3:GetObject" ||
+		!reflect.DeepEqual(st[0].Resource, []string{"arn:aws:s3:::" + testBucket + "/photos/*", "arn:aws:s3:::" + testBucket + "/files/*"}) {
+		t.Fatalf("policy = %s", aws.ToString(a.policy.Policy))
 	}
 }
 

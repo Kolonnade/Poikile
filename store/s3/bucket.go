@@ -2,6 +2,7 @@ package s3
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -46,17 +47,29 @@ func (p *Provider) EnsureBucket(ctx context.Context, name string, t bucket.Templ
 	if err := wrap("create", p.createBucket(ctx, name)); err != nil {
 		return err
 	}
+	// ACLs are always blocked. A public bucket allows a bucket policy,
+	// and only the policy below grants anything.
 	_, err := p.api.PutPublicAccessBlock(ctx, &awss3.PutPublicAccessBlockInput{
 		Bucket: b,
 		PublicAccessBlockConfiguration: &types.PublicAccessBlockConfiguration{
 			BlockPublicAcls:       aws.Bool(true),
 			IgnorePublicAcls:      aws.Bool(true),
-			BlockPublicPolicy:     aws.Bool(true),
-			RestrictPublicBuckets: aws.Bool(true),
+			BlockPublicPolicy:     aws.Bool(!t.Public()),
+			RestrictPublicBuckets: aws.Bool(!t.Public()),
 		},
 	})
 	if err := optional("public access block", err); err != nil {
 		return err
+	}
+	if t.Public() {
+		policy, err := publicPolicy(name, t.PublicPrefixes)
+		if err != nil {
+			return wrap("policy", err)
+		}
+		_, err = p.api.PutBucketPolicy(ctx, &awss3.PutBucketPolicyInput{Bucket: b, Policy: aws.String(policy)})
+		if err := wrap("policy", err); err != nil {
+			return err
+		}
 	}
 	_, err = p.api.PutBucketEncryption(ctx, &awss3.PutBucketEncryptionInput{
 		Bucket: b,
@@ -131,6 +144,26 @@ func (p *Provider) EnsureBucket(ctx context.Context, name string, t bucket.Templ
 		}
 	}
 	return nil
+}
+
+// publicPolicy grants anonymous s3:GetObject on keys under prefixes, and
+// nothing else: no listing (rule 4), and never incoming/.
+func publicPolicy(name string, prefixes []string) (string, error) {
+	resources := make([]string, len(prefixes))
+	for i, pfx := range prefixes {
+		resources[i] = "arn:aws:s3:::" + name + "/" + pfx + "*"
+	}
+	b, err := json.Marshal(map[string]any{
+		"Version": "2012-10-17",
+		"Statement": []map[string]any{{
+			"Sid":       "PublicRead",
+			"Effect":    "Allow",
+			"Principal": "*",
+			"Action":    "s3:GetObject",
+			"Resource":  resources,
+		}},
+	})
+	return string(b), err
 }
 
 // createBucket creates the bucket; BucketAlreadyOwnedByYou is success.

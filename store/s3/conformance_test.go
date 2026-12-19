@@ -169,9 +169,10 @@ func checkTemplate(t *testing.T, ctx context.Context, c *awss3.Client, name stri
 		failed("public access block", err)
 	} else {
 		pc := pab.PublicAccessBlockConfiguration
+		private := !tmpl.Public()
 		if pc == nil || !aws.ToBool(pc.BlockPublicAcls) || !aws.ToBool(pc.IgnorePublicAcls) ||
-			!aws.ToBool(pc.BlockPublicPolicy) || !aws.ToBool(pc.RestrictPublicBuckets) {
-			t.Errorf("public access block not fully on: %+v", pc)
+			aws.ToBool(pc.BlockPublicPolicy) != private || aws.ToBool(pc.RestrictPublicBuckets) != private {
+			t.Errorf("public access block (public %v): %+v", !private, pc)
 		}
 		t.Logf("checked public access block")
 	}

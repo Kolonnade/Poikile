@@ -31,3 +31,24 @@ func TestBaselineValidate(t *testing.T) {
 		t.Errorf("good LogBucket: %v", err)
 	}
 }
+
+func TestPublicPrefixes(t *testing.T) {
+	ok := Baseline("https://app.example")
+	ok.PublicPrefixes = []string{"photos/", "files/", "a/b/"}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !ok.Public() || !ok.IsPublicKey("photos/x/web") || ok.IsPublicKey("incoming/x") || ok.IsPublicKey("photo/x") {
+		t.Fatal("IsPublicKey")
+	}
+	if Baseline("https://app.example").Public() {
+		t.Fatal("baseline is public")
+	}
+	for _, bad := range []string{"", "/", "photos", "/photos/", "incoming/", "incoming/x/", "./", "../", "a//", "a/./", ".hidden/", "a*/", "a/../b/"} {
+		tpl := Baseline("https://app.example")
+		tpl.PublicPrefixes = []string{bad}
+		if err := tpl.Validate(); err == nil {
+			t.Errorf("%q: Validate accepted it", bad)
+		}
+	}
+}
