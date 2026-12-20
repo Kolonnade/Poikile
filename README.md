@@ -124,6 +124,8 @@ Rule 6 used to say "re-encode everything". Re-encoding is what makes inline disp
 TEST_S3_ENDPOINT=http://127.0.0.1:9000 TEST_S3_ACCESS_KEY=... TEST_S3_SECRET_KEY=... go test ./store/s3/
 ```
 
+On a Mac, `scripts/minio-tart.sh up` runs MinIO in a [Tart](https://tart.run) VM at that address, with access key `poikiletest` and secret `poikiletest-secret`; `scripts/minio-tart.sh down` removes it.
+
 Against an endpoint the test builds its provider with `s3.FromStatic(endpoint, accessKey, secretKey, s3.Options{AllowUnsupported: true})`, as a local dev setup should: MinIO doesn't implement the public access block, CORS, access logging, or encryption without a KMS, so `EnsureBucket` skips those steps there. Versioning and lifecycle are always applied. Leave `AllowUnsupported` off on AWS.
 
 `TestPublicBucket` uses the same variables. It ensures a public bucket and reads it with anonymous HTTP requests: a key under a public prefix must be readable at its `PublicURL`, and other keys, `incoming/` and listing must be refused. Against MinIO, `PublicBaseURL` is the endpoint plus `/{bucket}`. On AWS it needs the account-level setting described in [Public assets](#public-assets).

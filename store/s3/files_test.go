@@ -60,9 +60,8 @@ func TestFilesEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("bucket %s", name)
-	if err := p.EnsureBucket(ctx, name, bucket.Baseline("http://localhost:8080")); err != nil {
-		t.Fatal(err)
-	}
+	// Registered before EnsureBucket, so a bucket created by a run that
+	// fails partway is still removed; a missing bucket is not an error.
 	var keys []string
 	t.Cleanup(func() {
 		for _, k := range keys {
@@ -72,6 +71,9 @@ func TestFilesEndToEnd(t *testing.T) {
 			t.Errorf("cleanup: %v (remove %s by hand)", err, name)
 		}
 	})
+	if err := p.EnsureBucket(ctx, name, bucket.Baseline("http://localhost:8080")); err != nil {
+		t.Fatal(err)
+	}
 
 	sendFile := func(ct string, body []byte) string {
 		t.Helper()

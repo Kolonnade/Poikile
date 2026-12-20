@@ -53,23 +53,24 @@ All on `main`, one per issue:
 ## Verified
 
 - `go vet ./...` and `go test ./...` pass on `main`.
-- The live S3 tests passed against a local MinIO (`minio/minio` in Docker), including `TestPublicBucket`: an anonymous GET read a photo at its `PublicURL` with its stored `Cache-Control`; a key outside the public prefix, an `incoming/` key and a listing were refused. `TestConformance` covered any-type uploads and their size limit.
+- The live S3 tests passed against a local MinIO, first in Docker and again on 2026-12-19 in a Tart Ubuntu VM, including `TestPublicBucket`: an anonymous GET read a photo at its `PublicURL` with its stored `Cache-Control`; a key outside the public prefix, an `incoming/` key and a listing were refused. `TestConformance` covered any-type uploads and their size limit.
 
-To run them again:
+- On 2026-12-19 the live tests also passed against real AWS (us-east-1) with `TEST_S3_PROFILE=poikile-test`, a role limited to `poikile-test-*` buckets, in an account with no account-level Block Public Access. `TestConformance` checked the public access block, encryption, versioning, lifecycle and CORS that MinIO skips, and `TestPublicBucket` turned off its own bucket's block and read a photo anonymously at its `https://<bucket>.s3.us-east-1.amazonaws.com/` URL. Both buckets were deleted afterwards. `ListDenied` was skipped (no list check is set for these credentials) and `TestFilesEndToEnd` runs only against an endpoint.
+
+To run them again, with Tart (no Docker needed):
 
 ```sh
-docker run -d --rm --name poikile-minio -p 127.0.0.1:9000:9000 \
-  -e MINIO_ROOT_USER=poikiletest -e MINIO_ROOT_PASSWORD=poikiletest-secret \
-  minio/minio server /data
+scripts/minio-tart.sh up
 TEST_S3_ENDPOINT=http://127.0.0.1:9000 TEST_S3_ACCESS_KEY=poikiletest \
   TEST_S3_SECRET_KEY=poikiletest-secret go test ./store/s3/ -count=1 -v
-docker stop poikile-minio
+scripts/minio-tart.sh down
 ```
+
+The script builds MinIO from source for linux/arm64, because MinIO no longer publishes free binaries, and reaches it through an ssh tunnel on `127.0.0.1:9000`, because macOS Local Network privacy stops a freshly built test binary from dialing the VM's own address.
 
 ## Not yet verified or done
 
-- **Not run against real AWS.** MinIO doesn't implement the public access block, encryption or CORS, so those steps were skipped there and are covered only by unit tests against a stub. A run with `TEST_S3_PROFILE` would cover them.
-- **AWS account setting.** AWS accounts block public bucket policies by default. The account-level Block Public Access settings `BlockPublicPolicy` and `RestrictPublicBuckets` must be off before a public bucket's `EnsureBucket` can work. Every private bucket still blocks them itself.
+- **AWS account setting.** AWS accounts block public bucket policies by default. If the account-level Block Public Access sets `BlockPublicPolicy` or `RestrictPublicBuckets`, a public bucket's `EnsureBucket` fails. Every private bucket still blocks them itself.
 - **Fewer safety headers on public files.** Read straight from S3, a public file gets its stored `Content-Disposition: attachment` but not the `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` that `serve` adds, because S3 can't store those. A CDN in front can add them.
 - **No CDN purge implementation.** `Purger` is a hook; the app writes it for its CDN.
 - **Unpublishing can't recall copies** already in browsers or other caches until their `Cache-Control` runs out.
