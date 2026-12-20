@@ -6,7 +6,7 @@ The painted colonnade of [Kolonnade](https://github.com/Kolonnade). The Stoa Poi
 
 Like [Portiko](https://github.com/Kolonnade/Portiko), the name carries a **K**. It makes the name unique, and the K stands for **key**, as in passkey. Paired with Portiko, the pictures here sit behind a sign-in that opens with a passkey.
 
-> **Status: early.** The packages are here and tested. Nothing is tagged yet, so pin a commit.
+> **Status: early.** The packages are here and tested. Releases are tagged from v0.1.0; while the version is 0.x, a minor release may change the API.
 
 ## What it does
 
