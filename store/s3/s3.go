@@ -6,10 +6,14 @@ package s3
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/Kolonnade/Poikile/bucket"
@@ -143,11 +148,14 @@ func FromStatic(endpoint, accessKey, secretKey string, o Options) (*Provider, er
 }
 
 // Get opens an object. A missing bucket or key returns store.ErrNotFound.
+// It asks for the object's checksums, so SHA256 is the one stored with the
+// object (empty if it has none) and the SDK checks the bytes against it as
+// they are read.
 func (p *Provider) Get(ctx context.Context, b, key string) (io.ReadCloser, store.ObjectInfo, error) {
 	if err := store.ValidKey(key); err != nil {
 		return nil, store.ObjectInfo{}, err
 	}
-	out, err := p.api.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	out, err := p.api.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), ChecksumMode: types.ChecksumModeEnabled})
 	if err != nil {
 		if notFound(err) || denied(err) {
 			return nil, store.ObjectInfo{}, fmt.Errorf("s3: get %s/%s: %w", b, key, store.ErrNotFound)
@@ -159,18 +167,82 @@ func (p *Provider) Get(ctx context.Context, b, key string) (io.ReadCloser, store
 		Size:               aws.ToInt64(out.ContentLength),
 		CacheControl:       aws.ToString(out.CacheControl),
 		ContentDisposition: aws.ToString(out.ContentDisposition),
+		SHA256:             hexSum(out.ChecksumSHA256, out.ChecksumType),
 	}, nil
 }
 
-// Put writes an object. A missing bucket returns store.ErrNoBucket.
+// hexSum turns S3's base64 SHA-256 checksum into lowercase hex. A
+// composite checksum (a multipart upload's hash of part hashes) is not the
+// object's SHA-256, so it is dropped, as is anything malformed.
+func hexSum(b64 *string, typ types.ChecksumType) string {
+	if b64 == nil || typ == types.ChecksumTypeComposite {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(*b64)
+	if err != nil || len(raw) != sha256.Size {
+		return ""
+	}
+	return hex.EncodeToString(raw)
+}
+
+// Put writes an object, replacing any at key. A missing bucket returns
+// store.ErrNoBucket.
+//
+// Every write carries the body's SHA-256 as its x-amz-checksum-sha256, so
+// S3 checks the bytes it received and stores the checksum with the object.
+// When info.SHA256 is set it is sent as is, and S3 refuses bytes that don't
+// match (store.ErrChecksumMismatch). Otherwise Put hashes the body first:
+// a seekable body is read and rewound; a stream is copied to a temporary
+// file as it is hashed, then sent from there.
 func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) error {
+	return p.write(ctx, b, key, body, info, false)
+}
+
+// Create writes an object only if key holds none, with S3's conditional
+// write (If-None-Match: *); otherwise it returns store.ErrExists and the
+// object is unchanged. A key whose current version is a delete marker
+// counts as absent. When two Creates race, S3 may answer one with 409
+// ConditionalRequestConflict; Create then sends it again (up to
+// createAttempts times in all), so it ends in success or ErrExists. A
+// stream with info.SHA256 set can't be resent, and its 409 is returned as
+// an error that is not ErrExists.
+func (p *Provider) Create(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) error {
+	return p.write(ctx, b, key, body, info, true)
+}
+
+func (p *Provider) write(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo, create bool) error {
 	if err := store.ValidKey(key); err != nil {
 		return err
 	}
 	if err := store.CheckInfo(info); err != nil {
 		return err
 	}
-	in := &awss3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: body}
+	op := "put"
+	if create {
+		op = "create"
+	}
+	sum := info.SHA256
+	if sum == "" {
+		var size int64
+		var cleanup func()
+		var err error
+		body, sum, size, cleanup, err = hashBody(body)
+		if err != nil {
+			return fmt.Errorf("s3: %s %s/%s: %w", op, b, key, err)
+		}
+		defer cleanup()
+		info.Size = size
+	}
+	raw, _ := hex.DecodeString(sum) // CheckInfo checked it
+	in := &awss3.PutObjectInput{
+		Bucket:         aws.String(b),
+		Key:            aws.String(key),
+		Body:           body,
+		ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(raw)),
+	}
+	if create {
+		in.IfNoneMatch = aws.String("*")
+	}
 	if info.ContentType != "" {
 		in.ContentType = aws.String(info.ContentType)
 	}
@@ -187,16 +259,77 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 	if _, ok := body.(io.Seeker); !ok {
 		// A stream can't be hashed before it is sent, so sign it as
 		// UNSIGNED-PAYLOAD; without this the SDK refuses it over plain
-		// HTTP (a local MinIO).
+		// HTTP (a local MinIO). The checksum header still covers it.
 		opts = append(opts, awss3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware))
 	}
-	if _, err := p.api.PutObject(ctx, in, opts...); err != nil {
-		if noBucket(err) {
-			return fmt.Errorf("s3: put %s/%s: %w", b, key, store.ErrNoBucket)
+	start := int64(-1)
+	if sk, ok := body.(io.Seeker); ok && create {
+		if pos, err := sk.Seek(0, io.SeekCurrent); err == nil {
+			start = pos
 		}
-		return fmt.Errorf("s3: put %s/%s: %w", b, key, err)
+	}
+	_, err := p.api.PutObject(ctx, in, opts...)
+	for i := 1; i < createAttempts && err != nil && create && conflict(err) && start >= 0; i++ {
+		if _, serr := body.(io.Seeker).Seek(start, io.SeekStart); serr != nil {
+			break
+		}
+		_, err = p.api.PutObject(ctx, in, opts...)
+	}
+	if err != nil {
+		switch {
+		case noBucket(err):
+			return fmt.Errorf("s3: %s %s/%s: %w", op, b, key, store.ErrNoBucket)
+		case create && preconditionFailed(err):
+			return fmt.Errorf("s3: %s %s/%s: %w", op, b, key, store.ErrExists)
+		case badDigest(err):
+			return fmt.Errorf("s3: %s %s/%s: %w", op, b, key, store.ErrChecksumMismatch)
+		}
+		return fmt.Errorf("s3: %s %s/%s: %w", op, b, key, err)
 	}
 	return nil
+}
+
+// createAttempts bounds how often Create sends a write S3 answered with 409
+// ConditionalRequestConflict.
+const createAttempts = 5
+
+// hashBody returns body's SHA-256 in hex and its length, and a body to send
+// in its place, positioned where body was. A seekable body is read and
+// rewound; anything else is copied to a temporary file, which cleanup
+// removes.
+func hashBody(body io.Reader) (io.Reader, string, int64, func(), error) {
+	h := sha256.New()
+	if s, ok := body.(io.ReadSeeker); ok {
+		start, err := s.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, "", 0, nil, err
+		}
+		n, err := io.Copy(h, s)
+		if err != nil {
+			return nil, "", 0, nil, err
+		}
+		if _, err := s.Seek(start, io.SeekStart); err != nil {
+			return nil, "", 0, nil, err
+		}
+		return s, hex.EncodeToString(h.Sum(nil)), n, func() {}, nil
+	}
+	f, err := os.CreateTemp("", "poikile-s3-put-*")
+	if err != nil {
+		return nil, "", 0, nil, err
+	}
+	cleanup := func() {
+		f.Close()
+		os.Remove(f.Name())
+	}
+	n, err := io.Copy(io.MultiWriter(f, h), body)
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		cleanup()
+		return nil, "", 0, nil, err
+	}
+	return f, hex.EncodeToString(h.Sum(nil)), n, cleanup, nil
 }
 
 // maxVersions bounds how many versions of one key Delete removes.
@@ -270,6 +403,41 @@ func notFound(err error) bool {
 	}
 	var re *awshttp.ResponseError
 	return errors.As(err, &re) && re.HTTPStatusCode() == 404
+}
+
+// preconditionFailed reports a 412: a conditional write found the key.
+func preconditionFailed(err error) bool {
+	var ae smithy.APIError
+	if errors.As(err, &ae) && ae.ErrorCode() == "PreconditionFailed" {
+		return true
+	}
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && re.HTTPStatusCode() == 412
+}
+
+// conflict reports a 409 ConditionalRequestConflict: another conditional
+// write to the key was in flight.
+func conflict(err error) bool {
+	var ae smithy.APIError
+	if errors.As(err, &ae) && ae.ErrorCode() == "ConditionalRequestConflict" {
+		return true
+	}
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && re.HTTPStatusCode() == 409
+}
+
+// badDigest reports that the server's checksum of the body did not match
+// the one sent (BadDigest on AWS; MinIO also answers
+// XAmzContentChecksumMismatch).
+func badDigest(err error) bool {
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		switch ae.ErrorCode() {
+		case "BadDigest", "XAmzContentChecksumMismatch":
+			return true
+		}
+	}
+	return false
 }
 
 func noBucket(err error) bool {

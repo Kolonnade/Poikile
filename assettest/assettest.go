@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/Kolonnade/Poikile/bucket"
@@ -254,7 +257,7 @@ func Provider(t *testing.T, p store.Provider, o Options) {
 
 	t.Run("Headers", func(t *testing.T) {
 		k := objectKey(t)
-		in := store.ObjectInfo{ContentType: "application/pdf", Size: 3, CacheControl: "public, max-age=60", ContentDisposition: `attachment; filename="a.pdf"`}
+		in := store.ObjectInfo{ContentType: "application/pdf", Size: 3, CacheControl: "public, max-age=60", ContentDisposition: `attachment; filename="a.pdf"`, SHA256: sum([]byte("pdf"))}
 		t.Logf("put %s with Cache-Control and Content-Disposition", k)
 		if err := p.Put(ctx, o.Bucket, k, bytes.NewReader([]byte("pdf")), in); err != nil {
 			t.Fatalf("Put %s: %v", k, err)
@@ -286,6 +289,174 @@ func Provider(t *testing.T, p store.Provider, o Options) {
 			t.Fatalf("Delete %s: %v", k, err)
 		}
 		wantNotFound(t, ctx, p, o.Bucket, k)
+	})
+
+	t.Run("SHA256", func(t *testing.T) {
+		data := randomBytes(t, 4096)
+		want := sum(data)
+		t.Logf("a Put without a SHA256 stores the one it computes, seekable or streamed")
+		for name, body := range map[string]func() io.Reader{
+			"seekable": func() io.Reader { return bytes.NewReader(data) },
+			"stream":   func() io.Reader { return io.MultiReader(bytes.NewReader(data[:10]), bytes.NewReader(data[10:])) },
+		} {
+			k := objectKey(t)
+			if err := p.Put(ctx, o.Bucket, k, body(), store.ObjectInfo{ContentType: "application/octet-stream", Size: int64(len(data))}); err != nil {
+				t.Fatalf("Put %s (%s): %v", k, name, err)
+			}
+			got, info := mustGet(t, ctx, p, o.Bucket, k)
+			if !bytes.Equal(got, data) || info.SHA256 != want {
+				t.Errorf("Get %s (%s): SHA256 %q, want %q", k, name, info.SHA256, want)
+			}
+		}
+
+		t.Logf("a Put with the matching SHA256, seekable or streamed, is stored")
+		for name, body := range map[string]io.Reader{
+			"seekable": bytes.NewReader(data),
+			"stream":   io.MultiReader(bytes.NewReader(data)),
+		} {
+			k := objectKey(t)
+			if err := p.Put(ctx, o.Bucket, k, body, store.ObjectInfo{ContentType: "application/octet-stream", Size: int64(len(data)), SHA256: want}); err != nil {
+				t.Fatalf("Put %s (%s) with its SHA256: %v", k, name, err)
+			}
+			if _, info := mustGet(t, ctx, p, o.Bucket, k); info.SHA256 != want {
+				t.Errorf("Get %s (%s): SHA256 %q, want %q", k, name, info.SHA256, want)
+			}
+		}
+
+		wrong := sum([]byte("something else"))
+		t.Logf("a Put or Create with the wrong SHA256 fails and stores nothing")
+		for name, body := range map[string]io.Reader{
+			"seekable": bytes.NewReader(data),
+			"stream":   io.MultiReader(bytes.NewReader(data)),
+		} {
+			k := objectKey(t)
+			if err := p.Put(ctx, o.Bucket, k, body, store.ObjectInfo{ContentType: "application/octet-stream", Size: int64(len(data)), SHA256: wrong}); !errors.Is(err, store.ErrChecksumMismatch) {
+				t.Errorf("Put %s (%s) with a wrong SHA256: %v, want ErrChecksumMismatch", k, name, err)
+			}
+			wantNotFound(t, ctx, p, o.Bucket, k)
+		}
+		k := objectKey(t)
+		if err := p.Create(ctx, o.Bucket, k, bytes.NewReader(data), store.ObjectInfo{ContentType: "application/octet-stream", Size: int64(len(data)), SHA256: wrong}); !errors.Is(err, store.ErrChecksumMismatch) {
+			t.Errorf("Create %s with a wrong SHA256: %v, want ErrChecksumMismatch", k, err)
+		}
+		wantNotFound(t, ctx, p, o.Bucket, k)
+
+		t.Logf("a Put with the wrong SHA256 over an object leaves it as it was")
+		if err := p.Put(ctx, o.Bucket, k, bytes.NewReader([]byte("old")), store.ObjectInfo{ContentType: "text/plain", Size: 3}); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+		if err := p.Put(ctx, o.Bucket, k, bytes.NewReader(data), store.ObjectInfo{ContentType: "application/octet-stream", Size: int64(len(data)), SHA256: wrong}); !errors.Is(err, store.ErrChecksumMismatch) {
+			t.Errorf("Put %s with a wrong SHA256: %v, want ErrChecksumMismatch", k, err)
+		}
+		if got, info := mustGet(t, ctx, p, o.Bucket, k); string(got) != "old" || info.SHA256 != sum([]byte("old")) {
+			t.Errorf("Get %s = %q (SHA256 %q), want the old object", k, got, info.SHA256)
+		}
+
+		t.Logf("a SHA256 that is not lowercase hex is refused")
+		bad := objectKey(t)
+		if err := p.Put(ctx, o.Bucket, bad, bytes.NewReader(data), store.ObjectInfo{Size: int64(len(data)), SHA256: "ABC"}); err == nil {
+			t.Errorf("Put accepted SHA256 %q", "ABC")
+		}
+		wantNotFound(t, ctx, p, o.Bucket, bad)
+	})
+
+	t.Run("Create", func(t *testing.T) {
+		k := objectKey(t)
+		first := store.ObjectInfo{ContentType: "text/plain", Size: 5, CacheControl: "no-store"}
+		t.Logf("create %s, then create it again", k)
+		if err := p.Create(ctx, o.Bucket, k, bytes.NewReader([]byte("first")), first); err != nil {
+			t.Fatalf("Create %s: %v", k, err)
+		}
+		if err := p.Create(ctx, o.Bucket, k, bytes.NewReader([]byte("second")), store.ObjectInfo{ContentType: "image/png", Size: 6}); !errors.Is(err, store.ErrExists) {
+			t.Fatalf("second Create %s: %v, want ErrExists", k, err)
+		}
+		first.SHA256 = sum([]byte("first"))
+		if got, info := mustGet(t, ctx, p, o.Bucket, k); string(got) != "first" || info != first {
+			t.Errorf("Get %s after the refused Create = %q, %+v; want %q, %+v", k, got, info, "first", first)
+		}
+		t.Logf("a streamed Create over it is refused too")
+		if err := p.Create(ctx, o.Bucket, k, io.MultiReader(bytes.NewReader([]byte("third"))), store.ObjectInfo{ContentType: "text/plain", Size: 5}); !errors.Is(err, store.ErrExists) {
+			t.Errorf("streamed Create %s: %v, want ErrExists", k, err)
+		}
+		t.Logf("Put still overwrites")
+		if err := p.Put(ctx, o.Bucket, k, bytes.NewReader([]byte("put")), store.ObjectInfo{ContentType: "text/plain", Size: 3}); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+		if got, _ := mustGet(t, ctx, p, o.Bucket, k); string(got) != "put" {
+			t.Errorf("Get %s = %q, want put", k, got)
+		}
+		t.Logf("after Delete, Create works again")
+		if err := p.Delete(ctx, o.Bucket, k); err != nil {
+			t.Fatalf("Delete %s: %v", k, err)
+		}
+		if err := p.Create(ctx, o.Bucket, k, bytes.NewReader([]byte("again")), store.ObjectInfo{ContentType: "text/plain", Size: 5}); err != nil {
+			t.Fatalf("Create %s after Delete: %v", k, err)
+		}
+		if got, _ := mustGet(t, ctx, p, o.Bucket, k); string(got) != "again" {
+			t.Errorf("Get %s = %q, want again", k, got)
+		}
+		t.Logf("Create in a missing bucket")
+		if err := p.Create(ctx, o.Bucket+"-missing", k, bytes.NewReader([]byte("x")), store.ObjectInfo{Size: 1}); !errors.Is(err, store.ErrNoBucket) {
+			t.Errorf("Create in a missing bucket: %v, want ErrNoBucket", err)
+		}
+	})
+
+	t.Run("CreateConcurrent", func(t *testing.T) {
+		const n = 8
+		k := objectKey(t)
+		t.Logf("%d Creates of %s at once: exactly one succeeds", n, k)
+		bodies := make([][]byte, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range n {
+			bodies[i] = randomBytes(t, 64<<10)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[i] = p.Create(ctx, o.Bucket, k, bytes.NewReader(bodies[i]), store.ObjectInfo{ContentType: "application/octet-stream", Size: int64(len(bodies[i]))})
+			}()
+		}
+		close(start)
+		wg.Wait()
+		winner := -1
+		for i, err := range errs {
+			switch {
+			case err == nil && winner >= 0:
+				t.Errorf("Creates #%d and #%d both succeeded", winner, i)
+			case err == nil:
+				winner = i
+			case !errors.Is(err, store.ErrExists):
+				t.Errorf("Create #%d: %v, want nil or ErrExists", i, err)
+			}
+		}
+		if winner < 0 {
+			t.Fatalf("no Create succeeded")
+		}
+		if got, info := mustGet(t, ctx, p, o.Bucket, k); !bytes.Equal(got, bodies[winner]) || info.SHA256 != sum(bodies[winner]) {
+			t.Errorf("Get %s: not the winning Create's bytes", k)
+		}
+	})
+
+	t.Run("ContentAddressed", func(t *testing.T) {
+		card := []byte(`{"name":"card","version":1}`)
+		h := sum(card)
+		k := "cards/" + h
+		track(k)
+		in := store.ObjectInfo{ContentType: "application/json", Size: int64(len(card)), CacheControl: "public, max-age=31536000, immutable", SHA256: h}
+		t.Logf("create a JSON object at its own hash, %s", k)
+		if err := p.Create(ctx, o.Bucket, k, bytes.NewReader(card), in); err != nil {
+			t.Fatalf("Create %s: %v", k, err)
+		}
+		got, info := mustGet(t, ctx, p, o.Bucket, k)
+		if !bytes.Equal(got, card) || info != in {
+			t.Errorf("Get %s = %q, %+v; want %q, %+v", k, got, info, card, in)
+		}
+		t.Logf("a second create-only write of the same card is refused")
+		if err := p.Create(ctx, o.Bucket, k, bytes.NewReader(card), in); !errors.Is(err, store.ErrExists) {
+			t.Errorf("second Create %s: %v, want ErrExists", k, err)
+		}
 	})
 
 	t.Run("ListDenied", func(t *testing.T) {
@@ -360,6 +531,12 @@ func wantNotFound(t *testing.T, ctx context.Context, p store.Provider, b, k stri
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Get %s: %v, want ErrNotFound", k, err)
 	}
+}
+
+// sum is the lowercase hex SHA-256 of b.
+func sum(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
 }
 
 func randomBytes(t *testing.T, n int) []byte {

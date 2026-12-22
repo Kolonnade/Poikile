@@ -145,3 +145,54 @@ func TestGetOneLineHeader(t *testing.T) {
 		t.Fatalf("info = %+v", info)
 	}
 }
+
+// An object written with CacheControl before objects carried a SHA-256
+// reads back with an empty one.
+func TestGetJSONHeaderWithoutSHA256(t *testing.T) {
+	p, _ := setup(t, Options{})
+	_, path, _ := p.path(bkt, "photos/x/web")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"contentType":"image/jpeg","cacheControl":"no-store"}`+"\nbytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := get(t, p, "photos/x/web")
+	if err != nil || info != (store.ObjectInfo{ContentType: "image/jpeg", CacheControl: "no-store", Size: 5}) {
+		t.Fatalf("info = %+v, %v", info, err)
+	}
+}
+
+// Create leaves no temp file, whether it wins, loses or fails.
+func TestCreateCleansTemp(t *testing.T) {
+	ctx := context.Background()
+	p, root := setup(t, Options{})
+	if err := p.Create(ctx, bkt, "k", strings.NewReader("x"), store.ObjectInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Create(ctx, bkt, "k", strings.NewReader("y"), store.ObjectInfo{}); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("second Create = %v", err)
+	}
+	if err := p.Create(ctx, bkt, "j", &failReader{n: 10}, store.ObjectInfo{}); err == nil {
+		t.Fatal("Create succeeded")
+	}
+	ents, err := os.ReadDir(filepath.Join(root, bkt, ".tmp"))
+	if err != nil || len(ents) != 0 {
+		t.Fatalf(".tmp = %v, %v", ents, err)
+	}
+}
+
+// The SHA-256 is written over its placeholder, not over a header value
+// that happens to look like one.
+func TestSHA256PlaceholderInHeader(t *testing.T) {
+	ctx := context.Background()
+	p, _ := setup(t, Options{})
+	ct := "text/" + sumPlaceholder
+	if err := p.Put(ctx, bkt, "k", strings.NewReader("x"), store.ObjectInfo{ContentType: ct}); err != nil {
+		t.Fatal(err)
+	}
+	_, info, err := get(t, p, "k")
+	if err != nil || info.ContentType != ct || info.SHA256 != "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881" {
+		t.Fatalf("info = %+v, %v", info, err)
+	}
+}

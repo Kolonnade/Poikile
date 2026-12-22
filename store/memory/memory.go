@@ -5,6 +5,8 @@ package memory
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"sync"
@@ -49,8 +51,19 @@ func (p *Provider) EnsureBucket(ctx context.Context, name string, t bucket.Templ
 	return nil
 }
 
-// Put stores body; info.Size is ignored in favor of the bytes read.
+// Put stores body, replacing any object at key; info.Size is ignored in
+// favor of the bytes read.
 func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) error {
+	return p.write(b, key, body, info, false)
+}
+
+// Create stores body only if key holds no object, else returns
+// store.ErrExists. The check and the write happen under one lock.
+func (p *Provider) Create(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) error {
+	return p.write(b, key, body, info, true)
+}
+
+func (p *Provider) write(b, key string, body io.Reader, info store.ObjectInfo, create bool) error {
 	if err := store.ValidKey(key); err != nil {
 		return err
 	}
@@ -67,13 +80,22 @@ func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info 
 	if err != nil {
 		return fmt.Errorf("memory: put %s/%s: %w", b, key, err)
 	}
+	sum := sha256.Sum256(data)
+	got := hex.EncodeToString(sum[:])
+	if info.SHA256 != "" && info.SHA256 != got {
+		return fmt.Errorf("memory: put %s/%s: %w", b, key, store.ErrChecksumMismatch)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	objs, ok := p.buckets[b]
 	if !ok {
 		return fmt.Errorf("memory: put %s/%s: %w", b, key, store.ErrNoBucket)
 	}
+	if _, exists := objs[key]; create && exists {
+		return fmt.Errorf("memory: create %s/%s: %w", b, key, store.ErrExists)
+	}
 	info.Size = int64(len(data))
+	info.SHA256 = got
 	objs[key] = object{data: data, info: info}
 	return nil
 }

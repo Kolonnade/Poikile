@@ -35,10 +35,11 @@ func TestCopyPrivateToPublicAndBack(t *testing.T) {
 
 	info, err := store.Copy(ctx, priv, privBkt, key, pub, pubBkt, key, func(i store.ObjectInfo) store.ObjectInfo {
 		i.CacheControl = "public, max-age=60"
-		i.Size = 99 // ignored
+		i.Size = 99   // ignored
+		i.SHA256 = "" // ignored
 		return i
 	})
-	want := store.ObjectInfo{ContentType: "image/jpeg", Size: 4, CacheControl: "public, max-age=60"}
+	want := store.ObjectInfo{ContentType: "image/jpeg", Size: 4, CacheControl: "public, max-age=60", SHA256: "41e5787e9f28562d07b891b1816b492309d646c0f2829743fa4963a9f9cc1d61"}
 	if err != nil || info != want {
 		t.Fatalf("Copy = %+v, %v", info, err)
 	}

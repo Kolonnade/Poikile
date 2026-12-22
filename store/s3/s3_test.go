@@ -41,7 +41,14 @@ type stubAPI struct {
 	policy    *awss3.PutBucketPolicyInput
 	put       *awss3.PutObjectInput
 	getOut    *awss3.GetObjectOutput
+	getIn     *awss3.GetObjectInput
 	putOpts   int
+	// putBody is what the last PutObject read from its body; putSeq, when
+	// not empty, gives the errors of the next PutObjects in turn, and
+	// puts counts them.
+	putBody []byte
+	putSeq  []error
+	puts    int
 	// versions is the one key's version stack, current last; deleted
 	// records the version ids DeleteObject was called with.
 	versions []string
@@ -86,9 +93,20 @@ func (s *stubAPI) PutBucketLogging(_ context.Context, in *awss3.PutBucketLogging
 func (s *stubAPI) PutObject(_ context.Context, in *awss3.PutObjectInput, opts ...func(*awss3.Options)) (*awss3.PutObjectOutput, error) {
 	s.put = in
 	s.putOpts = len(opts)
+	s.puts++
+	if in.Body != nil {
+		s.putBody, _ = io.ReadAll(in.Body)
+	}
+	if len(s.putSeq) > 0 {
+		err := s.putSeq[0]
+		s.putSeq = s.putSeq[1:]
+		s.calls = append(s.calls, "PutObject")
+		return &awss3.PutObjectOutput{}, err
+	}
 	return &awss3.PutObjectOutput{}, s.call("PutObject")
 }
-func (s *stubAPI) GetObject(_ context.Context, _ *awss3.GetObjectInput, _ ...func(*awss3.Options)) (*awss3.GetObjectOutput, error) {
+func (s *stubAPI) GetObject(_ context.Context, in *awss3.GetObjectInput, _ ...func(*awss3.Options)) (*awss3.GetObjectOutput, error) {
+	s.getIn = in
 	if err := s.call("GetObject"); err != nil {
 		return nil, err
 	}
@@ -609,6 +627,12 @@ func TestEnsureBucketAllowUnsupported(t *testing.T) {
 	}
 }
 
+// xSum is the base64 SHA-256 of "x", as S3 takes it.
+const (
+	xHex = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+	xB64 = "LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE="
+)
+
 func TestPutStreamIsUnsigned(t *testing.T) {
 	p, a, _ := newStub("")
 	ctx := context.Background()
@@ -619,11 +643,126 @@ func TestPutStreamIsUnsigned(t *testing.T) {
 	if a.putOpts != 0 {
 		t.Fatalf("seekable body: %d options", a.putOpts)
 	}
-	if err := p.Put(ctx, testBucket, key, io.MultiReader(strings.NewReader("x")), store.ObjectInfo{Size: 1}); err != nil {
+	if err := p.Put(ctx, testBucket, key, io.MultiReader(strings.NewReader("x")), store.ObjectInfo{Size: 1, SHA256: xHex}); err != nil {
 		t.Fatal(err)
 	}
 	if a.putOpts != 1 {
-		t.Fatalf("stream: %d options", a.putOpts)
+		t.Fatalf("stream with its SHA256: %d options", a.putOpts)
+	}
+}
+
+func TestPutSendsSHA256(t *testing.T) {
+	ctx := context.Background()
+	key := "files/" + testUUID + "/file"
+	for name, tc := range map[string]struct {
+		body io.Reader
+		info store.ObjectInfo
+	}{
+		"seekable":         {strings.NewReader("x"), store.ObjectInfo{}},
+		"seekable, given":  {strings.NewReader("x"), store.ObjectInfo{SHA256: xHex}},
+		"stream":           {io.MultiReader(strings.NewReader("x")), store.ObjectInfo{}},
+		"stream, given":    {io.MultiReader(strings.NewReader("x")), store.ObjectInfo{SHA256: xHex}},
+		"seekable, offset": {func() io.Reader { r := strings.NewReader("yx"); r.Seek(1, io.SeekStart); return r }(), store.ObjectInfo{}},
+	} {
+		p, a, _ := newStub("")
+		if err := p.Put(ctx, testBucket, key, tc.body, tc.info); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := aws.ToString(a.put.ChecksumSHA256); got != xB64 {
+			t.Errorf("%s: ChecksumSHA256 = %q, want %q", name, got, xB64)
+		}
+		if string(a.putBody) != "x" {
+			t.Errorf("%s: sent %q, want x", name, a.putBody)
+		}
+		if tc.info.SHA256 == "" && aws.ToInt64(a.put.ContentLength) != 1 {
+			t.Errorf("%s: ContentLength = %d, want 1", name, aws.ToInt64(a.put.ContentLength))
+		}
+		if a.put.IfNoneMatch != nil {
+			t.Errorf("%s: Put sent If-None-Match", name)
+		}
+	}
+}
+
+func TestPutChecksumMismatch(t *testing.T) {
+	p, a, _ := newStub("")
+	a.errs["PutObject"] = &smithy.GenericAPIError{Code: "BadDigest"}
+	err := p.Put(context.Background(), testBucket, "files/"+testUUID+"/file", strings.NewReader("y"), store.ObjectInfo{SHA256: xHex})
+	if !errors.Is(err, store.ErrChecksumMismatch) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCreate(t *testing.T) {
+	ctx := context.Background()
+	key := "cards/" + xHex
+	p, a, _ := newStub("")
+	if err := p.Create(ctx, testBucket, key, strings.NewReader("x"), store.ObjectInfo{ContentType: "application/json"}); err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToString(a.put.IfNoneMatch) != "*" || aws.ToString(a.put.ChecksumSHA256) != xB64 {
+		t.Fatalf("put = %+v", a.put)
+	}
+
+	a.errs["PutObject"] = &smithy.GenericAPIError{Code: "PreconditionFailed"}
+	if err := p.Create(ctx, testBucket, key, strings.NewReader("x"), store.ObjectInfo{}); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("412: %v", err)
+	}
+	if err := p.Put(ctx, testBucket, key, strings.NewReader("x"), store.ObjectInfo{}); errors.Is(err, store.ErrExists) {
+		t.Fatalf("Put mapped a 412 to ErrExists")
+	}
+	a.errs["PutObject"] = notFoundHTTP(412)
+	if err := p.Create(ctx, testBucket, key, strings.NewReader("x"), store.ObjectInfo{}); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("bare 412: %v", err)
+	}
+	delete(a.errs, "PutObject")
+
+	t.Log("a 409 conflict is sent again from the start of the body")
+	conflict := &smithy.GenericAPIError{Code: "ConditionalRequestConflict"}
+	a.puts, a.putSeq = 0, []error{conflict, conflict, &smithy.GenericAPIError{Code: "PreconditionFailed"}}
+	if err := p.Create(ctx, testBucket, key, io.MultiReader(strings.NewReader("x")), store.ObjectInfo{}); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("409, 409, 412: %v", err)
+	}
+	if a.puts != 3 || string(a.putBody) != "x" {
+		t.Fatalf("%d puts, last body %q", a.puts, a.putBody)
+	}
+	a.puts, a.putSeq = 0, []error{conflict, nil}
+	if err := p.Create(ctx, testBucket, key, strings.NewReader("x"), store.ObjectInfo{}); err != nil || a.puts != 2 {
+		t.Fatalf("409 then ok: %v after %d puts", err, a.puts)
+	}
+	a.puts, a.putSeq = 0, []error{conflict, conflict, conflict, conflict, conflict, conflict}
+	if err := p.Create(ctx, testBucket, key, strings.NewReader("x"), store.ObjectInfo{}); err == nil || errors.Is(err, store.ErrExists) || a.puts != createAttempts {
+		t.Fatalf("409s: %v after %d puts", err, a.puts)
+	}
+	a.puts, a.putSeq = 0, []error{conflict, nil}
+	if err := p.Create(ctx, testBucket, key, io.MultiReader(strings.NewReader("x")), store.ObjectInfo{SHA256: xHex}); err == nil || a.puts != 1 {
+		t.Fatalf("a stream with its SHA256 was resent: %v after %d puts", err, a.puts)
+	}
+}
+
+func TestGetSHA256(t *testing.T) {
+	for name, tc := range map[string]struct {
+		b64  *string
+		typ  types.ChecksumType
+		want string
+	}{
+		"full object": {aws.String(xB64), types.ChecksumTypeFullObject, xHex},
+		"untyped":     {aws.String(xB64), "", xHex},
+		"composite":   {aws.String(xB64), types.ChecksumTypeComposite, ""},
+		"none":        {nil, "", ""},
+		"malformed":   {aws.String("abc"), "", ""},
+	} {
+		p, a, _ := newStub("")
+		a.getOut = &awss3.GetObjectOutput{Body: io.NopCloser(strings.NewReader("x")), ChecksumSHA256: tc.b64, ChecksumType: tc.typ}
+		_, info, err := p.Get(context.Background(), testBucket, "cards/"+xHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.SHA256 != tc.want {
+			t.Errorf("%s: SHA256 = %q, want %q", name, info.SHA256, tc.want)
+		}
+		if a.getIn.ChecksumMode != types.ChecksumModeEnabled {
+			t.Errorf("%s: Get did not ask for checksums", name)
+		}
 	}
 }
 

@@ -68,6 +68,27 @@ To keep an image's exact bytes as well as its display sizes, call `StoreFile` wi
 
 S3 uploads are pre-signed POSTs, not PUTs: only a POST policy can bound the size. The `fs` provider signs PUTs. Send what `upload.Target.Method` says.
 
+## Create-only writes and SHA-256
+
+`Put` overwrites a key. `Create` writes it only if it holds no object; otherwise it returns `store.ErrExists` and leaves the object as it was. Of two `Create`s of one key at once, exactly one succeeds. On S3 it is a conditional write (`If-None-Match: *`), and a 409 from a racing write is sent again; `memory` checks and writes under one lock; `fs` hard-links the finished file into place, which fails if the key exists.
+
+Every write stores the object's SHA-256, and `Get` returns it in `ObjectInfo.SHA256` as lowercase hex. Pass `SHA256` to `Put` or `Create` and the write fails with `store.ErrChecksumMismatch`, storing nothing, unless the bytes match. On S3 it is the object's own SHA-256 checksum (`x-amz-checksum-sha256`), checked by S3 on write and by the SDK on read. Without a `SHA256`, the S3 provider hashes a seekable body before sending it, and copies a stream to a temporary file to hash it. Objects written before v0.2.0, and uploads sent straight to S3 with a pre-signed POST, return an empty `SHA256`. `store.Copy` keeps the source's hash, so the copy is checked against it.
+
+Together they store objects by content hash:
+
+```go
+sum := sha256.Sum256(card)
+h := hex.EncodeToString(sum[:])
+err := p.Create(ctx, bucket, "cards/"+h, bytes.NewReader(card), store.ObjectInfo{
+	ContentType:  "application/json",
+	CacheControl: process.PublicCacheControl,
+	SHA256:       h,
+})
+if errors.Is(err, store.ErrExists) {
+	// Already stored: the same key means the same bytes.
+}
+```
+
 ## Public assets
 
 Public assets are opt-in, and they never share a bucket with private ones. The app ensures a second bucket per owner (its own kind, such as `pub`) with `PublicPrefixes`:
@@ -100,7 +121,7 @@ Every bucket is versioned, so on S3 `Delete` removes a key for good: it asks `He
 
 The role that runs `EnsureBucket` needs `s3:CreateBucket`, `s3:PutBucketPublicAccessBlock`, `s3:PutEncryptionConfiguration`, `s3:PutBucketVersioning`, `s3:PutLifecycleConfiguration`, `s3:PutBucketCORS`, with a `LogBucket`, `s3:PutBucketLogging` and, for a public bucket, `s3:PutBucketPolicy`. `DeleteBucket` needs `s3:DeleteBucket`.
 
-The runtime role needs `s3:PutObject` and `s3:GetObject` (which `HeadObject` uses too), and `s3:DeleteObject` and `s3:DeleteObjectVersion` for `Delete`. It never gets `s3:ListBucket` (rule 4).
+The runtime role needs `s3:PutObject` (which `Create`'s conditional write uses too) and `s3:GetObject` (which `HeadObject` uses too), and `s3:DeleteObject` and `s3:DeleteObjectVersion` for `Delete`. It never gets `s3:ListBucket` (rule 4).
 
 ## Rules
 

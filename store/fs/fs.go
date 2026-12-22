@@ -1,15 +1,18 @@
 // Package fs is a store.Provider over files under a root directory, for
 // local dev and home servers. Each object is one file, root/<bucket>/<key>,
-// holding a header line and then its bytes. The header is the content
-// type alone, or a JSON object when the object has other headers (a
-// content type never starts with "{"). Writes go
-// to a temp file and are renamed into place, so a failed Put leaves the
-// previous object (or nothing) behind.
+// holding a header line and then its bytes. The header is a JSON object
+// with the object's headers and SHA-256; objects written before there were
+// other headers have the content type alone (a content type never starts
+// with "{"). Writes go to a temp file and are renamed into place, so a
+// failed Put leaves the previous object (or nothing) behind; Create links
+// the temp file into place instead, which fails if the key exists.
 package fs
 
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -173,53 +176,99 @@ func (p *Provider) PublicURL(b, key string) (string, error) {
 	return p.opts.PublicBaseURL + "/" + b + "/" + key, nil
 }
 
-// Put writes body atomically.
-func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) (err error) {
+// Put writes body atomically, replacing any object at key.
+func (p *Provider) Put(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) error {
+	return p.write(b, key, body, info, false)
+}
+
+// Create writes body only if key holds no object, else returns
+// store.ErrExists. It hard-links the finished temp file into place, which
+// the file system refuses if the key exists, so of two Creates at once
+// exactly one succeeds.
+func (p *Provider) Create(ctx context.Context, b, key string, body io.Reader, info store.ObjectInfo) error {
+	return p.write(b, key, body, info, true)
+}
+
+// sumPlaceholder holds the SHA-256's place in the header until the body
+// has been read; it is overwritten in place, at the same length.
+var sumPlaceholder = strings.Repeat("0", sha256.Size*2)
+
+func (p *Provider) write(b, key string, body io.Reader, info store.ObjectInfo, create bool) (err error) {
+	op := "put"
+	if create {
+		op = "create"
+	}
 	dir, dst, err := p.path(b, key)
 	if err != nil {
 		return err
 	}
 	if err := store.CheckInfo(info); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
+	want := info.SHA256
+	info.SHA256 = sumPlaceholder
 	header, err := encodeHeader(info)
 	if err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
+	sumAt := int64(strings.LastIndex(header, sumPlaceholder))
 	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("fs: put %s/%s: %w", b, key, store.ErrNoBucket)
+			return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, store.ErrNoBucket)
 		}
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
 	f, err := os.CreateTemp(filepath.Join(dir, tmpDir), "put-*")
 	if err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
 	tmp := f.Name()
+	closed := false
 	defer func() {
-		if err != nil {
+		if !closed {
 			f.Close()
+		}
+		// After a Create's link, or on any error, the temp name goes.
+		if err != nil || create {
 			os.Remove(tmp)
 		}
 	}()
 	if _, err = io.WriteString(f, header+"\n"); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
-	if _, err = io.Copy(f, body); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+	h := sha256.New()
+	if _, err = io.Copy(io.MultiWriter(f, h), body); err != nil {
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if want != "" && want != got {
+		err = store.ErrChecksumMismatch
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
+	}
+	if _, err = f.WriteAt([]byte(got), sumAt); err != nil {
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
 	if err = f.Sync(); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
+	closed = true
 	if err = f.Close(); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
+	}
+	if create {
+		if err = os.Link(tmp, dst); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				err = store.ErrExists
+			}
+			return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
+		}
+		return nil
 	}
 	if err = os.Rename(tmp, dst); err != nil {
-		return fmt.Errorf("fs: put %s/%s: %w", b, key, err)
+		return fmt.Errorf("fs: %s %s/%s: %w", op, b, key, err)
 	}
 	return nil
 }
@@ -229,15 +278,17 @@ type header struct {
 	ContentType        string `json:"contentType,omitempty"`
 	CacheControl       string `json:"cacheControl,omitempty"`
 	ContentDisposition string `json:"contentDisposition,omitempty"`
+	SHA256             string `json:"sha256,omitempty"`
 }
 
 // encodeHeader writes the content type alone when it is the only header,
 // as every object before CacheControl and ContentDisposition was written.
+// Objects written now always have a SHA256, so always get JSON.
 func encodeHeader(info store.ObjectInfo) (string, error) {
-	if info.CacheControl == "" && info.ContentDisposition == "" && !strings.HasPrefix(info.ContentType, "{") {
+	if info.CacheControl == "" && info.ContentDisposition == "" && info.SHA256 == "" && !strings.HasPrefix(info.ContentType, "{") {
 		return info.ContentType, nil
 	}
-	b, err := json.Marshal(header{info.ContentType, info.CacheControl, info.ContentDisposition})
+	b, err := json.Marshal(header{info.ContentType, info.CacheControl, info.ContentDisposition, info.SHA256})
 	return string(b), err
 }
 
@@ -249,7 +300,7 @@ func decodeHeader(line string) (store.ObjectInfo, error) {
 	if err := json.Unmarshal([]byte(line), &h); err != nil {
 		return store.ObjectInfo{}, err
 	}
-	return store.ObjectInfo{ContentType: h.ContentType, CacheControl: h.CacheControl, ContentDisposition: h.ContentDisposition}, nil
+	return store.ObjectInfo{ContentType: h.ContentType, CacheControl: h.CacheControl, ContentDisposition: h.ContentDisposition, SHA256: h.SHA256}, nil
 }
 
 type readCloser struct {
