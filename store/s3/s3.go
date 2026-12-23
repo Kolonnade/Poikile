@@ -387,8 +387,22 @@ func (p *Provider) currentVersion(ctx context.Context, b, key string) (*string, 
 			return aws.String(vid), true, nil
 		}
 	}
-	if notFound(err) || denied(err) {
+	if notFound(err) {
 		return nil, false, nil
+	}
+	if denied(err) {
+		// The answer to a HEAD has no body, so a missing key and refused
+		// credentials look the same. A GET of one byte says which: Delete must
+		// not report success while the object may still be there.
+		out, gerr := p.api.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), Range: aws.String("bytes=0-0")})
+		if gerr == nil {
+			out.Body.Close()
+			return nil, false, err
+		}
+		if notFound(gerr) || denied(gerr) {
+			return nil, false, nil
+		}
+		return nil, false, gerr
 	}
 	return nil, false, err
 }
@@ -449,11 +463,19 @@ func noBucket(err error) bool {
 // runtime role has no s3:ListBucket (README rule 4), and without it S3
 // cannot reveal that a key is absent, so it answers a missing key with 403
 // instead of 404. A real permission problem still surfaces, as an error,
-// on Put and EnsureBucket.
+// on Put and EnsureBucket. A 403 that names another reason, such as
+// InvalidAccessKeyId, ExpiredToken or RequestTimeTooSkewed, says nothing
+// about the key and is an error.
 func denied(err error) bool {
 	var ae smithy.APIError
-	if errors.As(err, &ae) && ae.ErrorCode() == "AccessDenied" {
-		return true
+	if errors.As(err, &ae) {
+		switch ae.ErrorCode() {
+		case "AccessDenied":
+			return true
+		case "", "Forbidden": // no body to read a code from, as for HEAD
+		default:
+			return false
+		}
 	}
 	var re *awshttp.ResponseError
 	return errors.As(err, &re) && re.HTTPStatusCode() == 403

@@ -468,21 +468,51 @@ func TestPutNoBucket(t *testing.T) {
 }
 
 func TestDeleteMissingIsNil(t *testing.T) {
-	for name, err := range map[string]error{
-		"404":          notFoundHTTP(404),
-		"403":          notFoundHTTP(403),
-		"NoSuchBucket": &smithy.GenericAPIError{Code: "NoSuchBucket"},
+	for name, tt := range map[string]struct {
+		head, get error
+		calls     []string
+	}{
+		"404":          {notFoundHTTP(404), nil, []string{"HeadObject"}},
+		"NoSuchBucket": {&smithy.GenericAPIError{Code: "NoSuchBucket"}, nil, []string{"HeadObject"}},
+		"403":          {notFoundHTTP(403), &smithy.GenericAPIError{Code: "AccessDenied"}, []string{"HeadObject", "GetObject"}},
+		"403 then 404": {notFoundHTTP(403), notFoundHTTP(404), []string{"HeadObject", "GetObject"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, a, _ := newStub("")
-			a.errs["HeadObject"] = err
+			a.errs["HeadObject"] = tt.head
+			if tt.get != nil {
+				a.errs["GetObject"] = tt.get
+			}
 			if err := p.Delete(context.Background(), testBucket, "photos/"+testUUID+"/thumb"); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(a.calls, []string{"HeadObject"}) {
+			if !reflect.DeepEqual(a.calls, tt.calls) {
 				t.Fatalf("calls = %v", a.calls)
 			}
 		})
+	}
+}
+
+// A HEAD refused because of the credentials must not pass for a missing
+// object: the app would drop its record and leave the file behind.
+func TestDeleteRefusedCredentials(t *testing.T) {
+	for _, code := range []string{"InvalidAccessKeyId", "ExpiredToken", "SignatureDoesNotMatch", "RequestTimeTooSkewed"} {
+		p, a, _ := newStub("")
+		a.errs["HeadObject"] = notFoundHTTP(403)
+		a.errs["GetObject"] = &smithy.GenericAPIError{Code: code}
+		if err := p.Delete(context.Background(), testBucket, "photos/"+testUUID+"/thumb"); err == nil {
+			t.Errorf("%s: Delete reported success", code)
+		}
+		if _, _, err := p.Get(context.Background(), testBucket, "photos/"+testUUID+"/thumb"); err == nil || errors.Is(err, store.ErrNotFound) {
+			t.Errorf("%s: Get = %v, want an error that isn't ErrNotFound", code, err)
+		}
+	}
+	// HEAD refused but the object is readable: it is there, so not deleted.
+	p, a, _ := newStub("")
+	a.errs["HeadObject"] = notFoundHTTP(403)
+	a.getOut = &awss3.GetObjectOutput{Body: io.NopCloser(strings.NewReader("x"))}
+	if err := p.Delete(context.Background(), testBucket, "photos/"+testUUID+"/thumb"); err == nil {
+		t.Error("Delete reported success for an object it can read")
 	}
 }
 
