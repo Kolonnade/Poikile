@@ -24,7 +24,7 @@ func heifErr(e C.struct_heif_error) error {
 	return fmt.Errorf("%w: %s", ErrDecode, C.GoString(e.message))
 }
 
-func decodeHEIF(b []byte, maxPixels int64) (stdimage.Image, []byte, error) {
+func decodeHEIF(b []byte, cfg Config) (stdimage.Image, []byte, error) {
 	ctx := C.heif_context_alloc()
 	if ctx == nil {
 		return nil, nil, ErrDecode
@@ -49,8 +49,8 @@ func decodeHEIF(b []byte, maxPixels int64) (stdimage.Image, []byte, error) {
 	if w < 1 || ht < 1 {
 		return nil, nil, ErrDecode
 	}
-	if w*ht > maxPixels {
-		return nil, nil, ErrTooManyPixels
+	if err := cfg.checkImage("heif", b, stdimage.Config{Width: int(w), Height: int(ht)}); err != nil {
+		return nil, nil, err
 	}
 
 	var tiff []byte

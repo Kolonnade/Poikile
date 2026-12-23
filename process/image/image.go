@@ -22,6 +22,7 @@ import (
 const (
 	DefaultMaxBytes  int64 = 25 << 20
 	DefaultMaxPixels int64 = 100_000_000
+	DefaultMaxMemory int64 = 1536 << 20
 )
 
 // ContentTypeJPEG is the content type of every rendition.
@@ -29,7 +30,7 @@ const ContentTypeJPEG = "image/jpeg"
 
 var (
 	ErrUnsupportedFormat = errors.New("not a JPEG, PNG, WebP, GIF or HEIC/HEIF image")
-	ErrTooManyPixels     = errors.New("image exceeds the pixel limit")
+	ErrTooManyPixels     = errors.New("image exceeds the pixel or memory limit")
 	ErrTooLarge          = errors.New("image exceeds the byte limit")
 	ErrDecode            = errors.New("image could not be decoded")
 	ErrHEICUnsupported   = errors.New("HEIC not supported in this build")
@@ -46,11 +47,18 @@ type Variant struct {
 }
 
 // Config lists the variants to produce and the limits to enforce. A zero
-// MaxBytes or MaxPixels means the default.
+// limit means the default. No side may be longer than 65,535 pixels, the
+// most a JPEG can have.
+//
+// MaxMemory bounds what Process is expected to hold at once, estimated from
+// the image's header before it is decoded: a small file can decode to
+// gigabytes. It is per call, so a server also limits how many run at the
+// same time. A full-size variant (LongEdge 0) needs the most.
 type Config struct {
 	Variants  []Variant
 	MaxBytes  int64
 	MaxPixels int64
+	MaxMemory int64
 }
 
 // DefaultConfig returns thumb, display and original.
@@ -63,12 +71,13 @@ func DefaultConfig() Config {
 		},
 		MaxBytes:  DefaultMaxBytes,
 		MaxPixels: DefaultMaxPixels,
+		MaxMemory: DefaultMaxMemory,
 	}
 }
 
 // Validate fills zero limits with the defaults and checks the config.
 func (c *Config) Validate() error {
-	if c.MaxBytes < 0 || c.MaxPixels < 0 {
+	if c.MaxBytes < 0 || c.MaxPixels < 0 || c.MaxMemory < 0 {
 		return errors.New("image: negative limit")
 	}
 	if c.MaxBytes == 0 {
@@ -76,6 +85,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxPixels == 0 {
 		c.MaxPixels = DefaultMaxPixels
+	}
+	if c.MaxMemory == 0 {
+		c.MaxMemory = DefaultMaxMemory
 	}
 	if len(c.Variants) == 0 {
 		return errors.New("image: no variants")
@@ -141,7 +153,7 @@ func Process(r io.Reader, cfg Config) (Result, error) {
 		tiff []byte
 	)
 	if format == "heif" {
-		img, tiff, err = decodeHEIF(data, cfg.MaxPixels)
+		img, tiff, err = decodeHEIF(data, cfg)
 		if err != nil {
 			return Result{}, err
 		}
@@ -164,8 +176,8 @@ func Process(r io.Reader, cfg Config) (Result, error) {
 		if ic.Width < 1 || ic.Height < 1 {
 			return Result{}, ErrDecode
 		}
-		if int64(ic.Width)*int64(ic.Height) > cfg.MaxPixels {
-			return Result{}, ErrTooManyPixels
+		if err := cfg.checkImage(format, data, ic); err != nil {
+			return Result{}, err
 		}
 		br = bytes.NewReader(data)
 		switch format {
@@ -192,14 +204,28 @@ func Process(r io.Reader, cfg Config) (Result, error) {
 		orientation = 1 // libheif already applies irot/imir
 	}
 
-	upright := flatten(orient(img, orientation))
-	b := upright.Bounds()
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	// The full-size upright copy is made only for a rendition that needs it;
+	// smaller ones are scaled first and then turned and flattened, which takes
+	// far less memory.
+	var upright stdimage.Image
+	for _, v := range cfg.Variants {
+		if v.LongEdge == 0 || v.LongEdge >= max(w, h) {
+			upright = flatten(orient(img, orientation))
+			break
+		}
+	}
 
-	res := Result{Format: format, Width: b.Dx(), Height: b.Dy(), CapturedAt: captured}
+	res := Result{Format: format, Width: w, Height: h, CapturedAt: captured}
+	if orientation >= 5 && orientation <= 8 {
+		res.Width, res.Height = h, w
+	}
 	for _, v := range cfg.Variants {
 		out := upright
-		if v.LongEdge > 0 {
-			out = resize(upright, v.LongEdge)
+		if v.LongEdge > 0 && v.LongEdge < max(w, h) {
+			dw, dh := scaledSize(w, h, v.LongEdge)
+			out = flatten(orient(scale(img, dw, dh), orientation))
 		}
 		var buf bytes.Buffer
 		if err := jpeg.Encode(&buf, out, &jpeg.Options{Quality: v.Quality}); err != nil {
@@ -228,26 +254,23 @@ func flatten(src stdimage.Image) stdimage.Image {
 	return dst
 }
 
-// resize scales src so its long edge is edge, never upscaling.
-func resize(src stdimage.Image, edge int) stdimage.Image {
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	long, short := w, h
+// scaledSize is the size of a w×h image whose long edge becomes edge.
+func scaledSize(w, h, edge int) (int, int) {
+	short := max(int(math.Round(float64(min(w, h))*float64(edge)/float64(max(w, h)))), 1)
 	if h > w {
-		long, short = h, w
+		return short, edge
 	}
-	if long <= edge {
-		return src
+	return edge, short
+}
+
+// checkImage refuses an image over the limits before it is decoded.
+func (c Config) checkImage(format string, data []byte, ic stdimage.Config) error {
+	w, h := int64(ic.Width), int64(ic.Height)
+	if err := checkSize(w, h, c.MaxPixels); err != nil {
+		return err
 	}
-	s := int(math.Round(float64(short) * float64(edge) / float64(long)))
-	if s < 1 {
-		s = 1
+	if workBytes(decodedBytes(format, data, ic), w, h, c.Variants) > c.MaxMemory {
+		return ErrTooManyPixels
 	}
-	dw, dh := edge, s
-	if h > w {
-		dw, dh = s, edge
-	}
-	dst := stdimage.NewRGBA(stdimage.Rect(0, 0, dw, dh))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
-	return dst
+	return nil
 }
