@@ -30,6 +30,7 @@ Poikile never decides who may see an asset. Your app answers that through a reso
 - `process` — the pipeline that turns an upload into its stored sizes, and `StoreFile` for files.
 - `process/image` — display sizes with private metadata removed.
 - `process/image/imagetest` — test images for the image package.
+- `process/clean` — copies an original photo, video or recording without its location and other metadata, and without compressing it again.
 - `cache` — the two-tier in-memory LRU cache.
 - `serve` — an `http.Handler` that authorizes, caches and streams.
 - `meter` — storage and transfer counters (planned).
